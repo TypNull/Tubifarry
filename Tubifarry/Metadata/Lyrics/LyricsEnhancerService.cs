@@ -39,6 +39,8 @@ namespace Tubifarry.Metadata.Lyrics
         private readonly IDiskProvider _diskProvider;
         private readonly TrackFileRepositoryHelper _trackFileRepositoryHelper;
         private readonly IMediaFileService _mediaFileService;
+        private readonly LyricsUpgrader _lyricsUpgrader;
+        private readonly EmbeddedLyricsTracker _embeddedLyricsTracker;
 
         public LyricsEnhancerService(
             HttpClient httpClient,
@@ -53,7 +55,8 @@ namespace Tubifarry.Metadata.Lyrics
             ITrackRepository trackRepository,
             IExtraFileService<OtherExtraFile> otherExtraFileService,
             IMetadataFileService metadataFileService,
-            IMediaFileService mediaFileService)
+            IMediaFileService mediaFileService,
+            IRecycleBinProvider recycleBinProvider)
         {
             _logger = logger;
             _httpClient = httpClient;
@@ -63,6 +66,8 @@ namespace Tubifarry.Metadata.Lyrics
             _diskProvider = diskProvider;
             _mediaFileService = mediaFileService;
             _trackFileRepositoryHelper = new TrackFileRepositoryHelper(database, eventAggregator, trackRepository, lyricFileService, otherExtraFileService, metadataFileService, logger);
+            _lyricsUpgrader = new LyricsUpgrader(_trackFileRepositoryHelper, lyricFileService, diskProvider, recycleBinProvider, logger);
+            _embeddedLyricsTracker = new EmbeddedLyricsTracker(lyricFileService);
         }
 
         public void Execute(LyricsUpdateCommand message, LyricsEnhancerSettings settings)
@@ -79,7 +84,7 @@ namespace Tubifarry.Metadata.Lyrics
                 LyricsProviderManager providers = new(_httpClient, _pageClient, _logger, settings);
                 _logger.ProgressInfo("Starting scheduled lyrics update");
 
-                ProcessingResult total = new();
+                LyricsUpdateResult total = new();
                 int processed = 0;
                 int lastId = 0;
 
@@ -95,14 +100,17 @@ namespace Tubifarry.Metadata.Lyrics
                     _logger.Debug($"Progress: {processed} tracks without lyrics processed");
                 }
 
-                if (processed == 0)
+                if (settings.OverwriteExistingLrcFiles)
+                    total.Add(_lyricsUpgrader.UpgradeAll(settings, (artist, trackFile) => FetchTrackLyrics(artist, trackFile, settings, providers)));
+
+                if (processed == 0 && total.Checked == 0)
                 {
                     _logger.Info("All tracks in database have lyric file entries");
                     message.SetCompletionMessage("All tracks have lyrics entries");
                     return;
                 }
 
-                string completionMsg = $"Lyrics update completed: {total.Created} created, {total.Synced} synced, {total.Failed} not found.";
+                string completionMsg = $"Lyrics update completed: {total.Created} created, {total.Upgraded} upgraded, {total.Synced} synced, {total.Failed} not found.";
                 _logger.Info(completionMsg);
                 message.SetCompletionMessage(completionMsg);
             }
@@ -113,8 +121,16 @@ namespace Tubifarry.Metadata.Lyrics
             }
         }
 
-        public MetadataFileResult? TrackMetadata(Artist artist, TrackFile trackFile, LyricsEnhancerSettings settings) =>
-            TrackMetadata(artist, trackFile, settings, new LyricsProviderManager(_httpClient, _pageClient, _logger, settings));
+        public MetadataFileResult? TrackMetadata(Artist artist, TrackFile trackFile, LyricsEnhancerSettings settings)
+        {
+            if (LyricsHelper.LyricFileExistsOnDisk(trackFile.Path, _diskProvider) || !LyricsHelper.NeedsLyrics(trackFile, settings, false, _logger))
+            {
+                _logger.Trace($"Lyrics already exist: {trackFile.Path}");
+                return null;
+            }
+
+            return FetchTrackLyrics(artist, trackFile, settings, new LyricsProviderManager(_httpClient, _pageClient, _logger, settings));
+        }
 
         public string GetFilenameAfterMove(Artist artist, TrackFile trackFile, MetadataFile metadataFile)
         {
@@ -130,9 +146,10 @@ namespace Tubifarry.Metadata.Lyrics
             return Path.Combine(artist.Path, metadataFile.RelativePath);
         }
 
-        private ProcessingResult ProcessTrackBatch(List<TrackFile> batch, LyricsEnhancerSettings settings, LyricsProviderManager providers)
+        private LyricsUpdateResult ProcessTrackBatch(List<TrackFile> batch, LyricsEnhancerSettings settings, LyricsProviderManager providers)
         {
-            ProcessingResult result = new();
+            LyricsUpdateResult result = new();
+            bool embedOnly = (LyricOptions)settings.LrcFileOptions == LyricOptions.Disabled;
 
             foreach (TrackFile trackFile in batch)
             {
@@ -153,9 +170,16 @@ namespace Tubifarry.Metadata.Lyrics
                         continue;
                     }
 
+                    if (!LyricsHelper.NeedsLyrics(trackFile, settings, settings.OverwriteExistingLrcFiles, _logger) || (embedOnly && !_embeddedLyricsTracker.IsCheckDue(trackFile, settings.UpdateInterval)))
+                    {
+                        result.Synced++;
+                        continue;
+                    }
+
                     _logger.ProgressTrace($"Searching lyrics for: {trackFile.Tracks?.Value?.FirstOrDefault()?.Title ?? Path.GetFileName(trackFile.Path)}");
 
-                    MetadataFileResult? metadataResult = TrackMetadata(artist, trackFile, settings, providers);
+                    SyncLevel embeddedBefore = LyricsHelper.GetEmbeddedSyncLevel(trackFile.Path, _logger);
+                    MetadataFileResult? metadataResult = FetchTrackLyrics(artist, trackFile, settings, providers);
                     Thread.Sleep(DelayBetweenTracks);
                     if (metadataResult != null && !string.IsNullOrEmpty(metadataResult.Contents))
                     {
@@ -163,11 +187,19 @@ namespace Tubifarry.Metadata.Lyrics
                         RegisterLyricFile(artist, trackFile, metadataResult.RelativePath);
                         result.Created++;
                     }
+                    else if (LyricsHelper.GetEmbeddedSyncLevel(trackFile.Path, _logger) > embeddedBefore)
+                    {
+                        _embeddedLyricsTracker.Reset(trackFile);
+                        result.Created++;
+                    }
                     else
                     {
                         _logger.Trace($"No lyrics found for: {trackFile.Path}");
                         result.Failed++;
                     }
+
+                    if (embedOnly)
+                        _embeddedLyricsTracker.MarkChecked(trackFile);
                 }
                 catch (Exception ex)
                 {
@@ -185,14 +217,8 @@ namespace Tubifarry.Metadata.Lyrics
             _logger.Trace($"Registered lyric file in database: {relativePath}");
         }
 
-        private MetadataFileResult? TrackMetadata(Artist artist, TrackFile trackFile, LyricsEnhancerSettings settings, LyricsProviderManager providers)
+        private MetadataFileResult? FetchTrackLyrics(Artist artist, TrackFile trackFile, LyricsEnhancerSettings settings, LyricsProviderManager providers)
         {
-            if (!settings.OverwriteExistingLrcFiles && LyricsHelper.LyricFileExistsOnDisk(trackFile.Path, _diskProvider))
-            {
-                _logger.Trace($"Lyric file already exists and overwrite is disabled: {trackFile.Path}");
-                return null;
-            }
-
             if (!_diskProvider.FileExists(trackFile.Path))
             {
                 _logger.Warn($"Track file does not exist: {trackFile.Path}");
@@ -235,7 +261,7 @@ namespace Tubifarry.Metadata.Lyrics
 
         private async Task<Lyric?> FetchLyricsAsync(TrackInfo trackInfo, LyricsEnhancerSettings settings, LyricsProviderManager providers)
         {
-            SyncLevel desiredLevel = GetDesiredSyncLevel(settings);
+            SyncLevel desiredLevel = LyricsSyncLevel.Preferred(settings);
             Lyric? bestSoFar = null;
 
             foreach ((bool Enabled, Func<CancellationToken, Task<Lyric?>> Fetch, string Name, TimeSpan Timeout) provider in EnumerateProviders(trackInfo, settings, providers))
@@ -253,14 +279,14 @@ namespace Tubifarry.Metadata.Lyrics
                     continue;
                 }
 
-                SyncLevel level = GetSyncLevel(lyric);
+                SyncLevel level = LyricsSyncLevel.Of(lyric);
                 if (level >= desiredLevel)
                 {
                     _logger.Trace($"Using {level} lyrics from {provider.Name} (desired: {desiredLevel})");
                     return lyric;
                 }
 
-                if (bestSoFar == null || level > GetSyncLevel(bestSoFar))
+                if (bestSoFar == null || level > LyricsSyncLevel.Of(bestSoFar))
                 {
                     _logger.Trace($"{provider.Name} returned {level} lyrics, keeping as fallback while searching for {desiredLevel}");
                     bestSoFar = lyric;
@@ -268,7 +294,7 @@ namespace Tubifarry.Metadata.Lyrics
             }
 
             if (bestSoFar != null)
-                _logger.Trace($"No provider returned {desiredLevel} lyrics, falling back to {GetSyncLevel(bestSoFar)}");
+                _logger.Trace($"No provider returned {desiredLevel} lyrics, falling back to {LyricsSyncLevel.Of(bestSoFar)}");
 
             return bestSoFar;
         }
@@ -309,11 +335,15 @@ namespace Tubifarry.Metadata.Lyrics
             if (option == LyricOptions.Disabled)
                 return;
 
-            string? lyricsToEmbed = GetLyricsContent(lyric, option);
-            if (string.IsNullOrWhiteSpace(lyricsToEmbed))
+            SyncLevel embedded = LyricsHelper.GetEmbeddedSyncLevel(trackFile.Path, _logger);
+            if (embedded != SyncLevel.None && !settings.OverwriteExistingLrcFiles)
                 return;
 
-            bool wasModified = LyricsHelper.EmbedLyricsInAudioFile(trackFile.Path, lyricsToEmbed, _logger, _rootFolderWatchingService);
+            string? lyricsToEmbed = LyricsHelper.GetLyricsContent(lyric, option);
+            if (LyricsSyncLevel.Of(lyricsToEmbed, LyricsHelper.LrcExtension) <= embedded)
+                return;
+
+            bool wasModified = LyricsHelper.EmbedLyricsInAudioFile(trackFile.Path, lyricsToEmbed!, _logger, _rootFolderWatchingService);
             if (wasModified && trackFile.Id > 0)
                 UpdateTrackFileAfterEmbed(trackFile);
         }
@@ -338,7 +368,7 @@ namespace Tubifarry.Metadata.Lyrics
         {
             Lyric lyricWithMeta = lyric with { Artist = trackInfo.Artist, Title = trackInfo.Title, Album = trackInfo.Album, Duration = trackInfo.DurationSeconds };
 
-            (LyricConverterBase Converter, string Extension)? target = SelectSyncLevel(lyricWithMeta, (LyricOptions)settings.LrcFileOptions) switch
+            (LyricConverterBase Converter, string Extension)? target = LyricsSyncLevel.Select(lyricWithMeta, (LyricOptions)settings.LrcFileOptions) switch
             {
                 SyncLevel.WordSynced => LyricsHelper.ResolveWordSynced(settings),
                 SyncLevel.LineSynced => LyricsHelper.ResolveLineSynced(settings),
@@ -351,69 +381,6 @@ namespace Tubifarry.Metadata.Lyrics
 
             string? content = target.Value.Converter.Write(lyricWithMeta);
             return string.IsNullOrEmpty(content) ? null : (content, target.Value.Extension);
-        }
-
-        private static string? GetLyricsContent(Lyric lyric, LyricOptions option) =>
-            SelectSyncLevel(lyric, option) switch
-            {
-                SyncLevel.WordSynced => new ElrcConverter().Write(lyric),
-                SyncLevel.LineSynced => new LrcConverter().Write(lyric),
-                SyncLevel.Plain => new PlainTextConverter().Write(lyric),
-                _ => null
-            };
-
-        private static SyncLevel? SelectSyncLevel(Lyric lyric, LyricOptions option) => option switch
-        {
-            LyricOptions.OnlyPlain => SyncLevel.Plain,
-            LyricOptions.OnlyLineSynced when lyric.HasLineSync => SyncLevel.LineSynced,
-            LyricOptions.PreferLineSynced => lyric.HasLineSync ? SyncLevel.LineSynced : SyncLevel.Plain,
-            LyricOptions.OnlyWordSynced when lyric.HasWordSync => SyncLevel.WordSynced,
-            LyricOptions.PreferWordSynced => lyric.HasWordSync ? SyncLevel.WordSynced
-                : lyric.HasLineSync ? SyncLevel.LineSynced
-                : SyncLevel.Plain,
-            _ => null
-        };
-
-        private static SyncLevel GetDesiredSyncLevel(LyricsEnhancerSettings settings)
-        {
-            static SyncLevel ForOption(LyricOptions option) => option switch
-            {
-                LyricOptions.OnlyWordSynced or LyricOptions.PreferWordSynced => SyncLevel.WordSynced,
-                LyricOptions.OnlyLineSynced or LyricOptions.PreferLineSynced => SyncLevel.LineSynced,
-                LyricOptions.OnlyPlain => SyncLevel.Plain,
-                _ => SyncLevel.None
-            };
-
-            SyncLevel fileLevel = ForOption((LyricOptions)settings.LrcFileOptions);
-            SyncLevel embedLevel = ForOption((LyricOptions)settings.LyricEmbeddingOption);
-            return fileLevel > embedLevel ? fileLevel : embedLevel;
-        }
-
-        private static SyncLevel GetSyncLevel(Lyric lyric) =>
-            lyric.HasWordSync ? SyncLevel.WordSynced :
-            lyric.HasLineSync ? SyncLevel.LineSynced :
-            SyncLevel.Plain;
-
-        private enum SyncLevel
-        {
-            None = 0,
-            Plain = 1,
-            LineSynced = 2,
-            WordSynced = 3
-        }
-
-        private sealed class ProcessingResult
-        {
-            public int Created;
-            public int Synced;
-            public int Failed;
-
-            public void Add(ProcessingResult other)
-            {
-                Created += other.Created;
-                Synced += other.Synced;
-                Failed += other.Failed;
-            }
         }
     }
 }

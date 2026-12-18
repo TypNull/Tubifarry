@@ -44,11 +44,18 @@ namespace Tubifarry.Metadata.Lyrics
             _logger = logger;
         }
 
-        public List<TrackFile> GetTracksWithoutLrcFilesBatch(int afterId, int limit)
+        public List<TrackFile> GetTracksWithoutLrcFilesBatch(int afterId, int limit) =>
+            GetTracksBatch(@"""LyricFiles"".""Id"" IS NULL", afterId, limit);
+
+        public List<TrackFile> GetTracksWithLrcFilesBatch(int afterId, int limit) =>
+            GetTracksBatch(@"""LyricFiles"".""Id"" IS NOT NULL", afterId, limit);
+
+        private List<TrackFile> GetTracksBatch(string lyricFilter, int afterId, int limit)
         {
             try
             {
-                SqlBuilder builder = TracksWithoutLrcQuery()
+                SqlBuilder builder = MonitoredTracksQuery()
+                    .Where(lyricFilter)
                     .Where($@"""TrackFiles"".""Id"" > {afterId}")
                     .GroupBy<TrackFile>(tf => tf.Id)
                     .OrderBy($@"""TrackFiles"".""Id"" ASC LIMIT {limit}");
@@ -68,7 +75,7 @@ namespace Tubifarry.Metadata.Lyrics
             }
             catch (Exception ex)
             {
-                _logger.Error(ex, $"Error querying tracks without LRC files (after id: {afterId}, limit: {limit})");
+                _logger.Error(ex, $"Error querying tracks for lyrics (after id: {afterId}, limit: {limit})");
                 return [];
             }
         }
@@ -199,14 +206,13 @@ namespace Tubifarry.Metadata.Lyrics
         private static bool PathsEqual(string? left, string? right) =>
             string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 
-        private SqlBuilder TracksWithoutLrcQuery() => Builder()
+        private SqlBuilder MonitoredTracksQuery() => Builder()
             .Join<TrackFile, Track>((tf, t) => tf.Id == t.TrackFileId)
             .Join<Track, AlbumRelease>((t, r) => t.AlbumReleaseId == r.Id)
             .Join<AlbumRelease, Album>((r, a) => r.AlbumId == a.Id)
             .Join<Album, Artist>((album, artist) => album.ArtistMetadataId == artist.ArtistMetadataId)
-            .LeftJoin(@"""LyricFiles"" ON ""TrackFiles"".""Id"" = ""LyricFiles"".""TrackFileId""")
+            .LeftJoin(@"""LyricFiles"" ON ""TrackFiles"".""Id"" = ""LyricFiles"".""TrackFileId"" AND ""LyricFiles"".""RelativePath"" <> ''")
             .Where<Artist>(a => a.Monitored == true)
-            .Where<AlbumRelease>(r => r.Monitored == true)
-            .Where(@"""LyricFiles"".""Id"" IS NULL");
+            .Where<AlbumRelease>(r => r.Monitored == true);
     }
 }

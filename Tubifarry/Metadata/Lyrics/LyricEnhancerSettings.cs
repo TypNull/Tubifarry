@@ -58,7 +58,7 @@ namespace Tubifarry.Metadata.Lyrics
         [FieldDefinition(4, Label = "Lyrics Embedding", Type = FieldType.Select, SelectOptions = typeof(LyricOptions), Section = MetadataSectionType.Metadata, HelpText = "Choose how to embed lyrics in audio files metadata")]
         public int LyricEmbeddingOption { get; set; } = (int)LyricOptions.Disabled;
 
-        [FieldDefinition(5, Label = "Overwrite Existing LRC Files", Type = FieldType.Checkbox, Section = MetadataSectionType.Metadata, HelpText = "Overwrite existing LRC files")]
+        [FieldDefinition(5, Label = "Upgrade Existing Lyrics", Type = FieldType.Checkbox, Section = MetadataSectionType.Metadata, HelpText = "Replace lyrics when a better format is found")]
         public bool OverwriteExistingLrcFiles { get; set; }
 
         // LRCLIB Provider settings

@@ -126,6 +126,42 @@ namespace Tubifarry.Metadata.Lyrics
             return string.Join(' ', builder.ToString().Split(' ', StringSplitOptions.RemoveEmptyEntries)).Normalize(NormalizationForm.FormC);
         }
 
+        public static bool NeedsLyrics(TrackFile trackFile, LyricsEnhancerSettings settings, bool allowUpgrade, Logger logger)
+        {
+            if (LyricsSyncLevel.Preferred((LyricOptions)settings.LrcFileOptions) != SyncLevel.None)
+                return true;
+
+            SyncLevel preferred = LyricsSyncLevel.Preferred((LyricOptions)settings.LyricEmbeddingOption);
+            if (preferred == SyncLevel.None)
+                return false;
+
+            SyncLevel embedded = GetEmbeddedSyncLevel(trackFile.Path, logger);
+            return embedded == SyncLevel.None || (allowUpgrade && embedded < preferred);
+        }
+
+        public static string? GetLyricsContent(Lyric lyric, LyricOptions option) =>
+            LyricsSyncLevel.Select(lyric, option) switch
+            {
+                SyncLevel.WordSynced => new ElrcConverter().Write(lyric),
+                SyncLevel.LineSynced => new LrcConverter().Write(lyric),
+                SyncLevel.Plain => new PlainTextConverter().Write(lyric),
+                _ => null
+            };
+
+        public static SyncLevel GetEmbeddedSyncLevel(string filePath, Logger logger)
+        {
+            try
+            {
+                using TagLib.File file = TagLib.File.Create(filePath);
+                return LyricsSyncLevel.Of(file.Tag.Lyrics, LrcExtension);
+            }
+            catch (Exception ex)
+            {
+                logger.Debug(ex, $"Failed to read embedded lyrics from file: {filePath}");
+                return SyncLevel.None;
+            }
+        }
+
         public static bool EmbedLyricsInAudioFile(string filePath, string lyrics, Logger logger, IRootFolderWatchingService rootFolderWatchingService)
         {
             try
