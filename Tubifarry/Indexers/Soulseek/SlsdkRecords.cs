@@ -224,6 +224,10 @@ namespace Tubifarry.Indexers.Soulseek
     public record SlskdDirectoryApiFile(
         [property: JsonPropertyName("filename")] string Filename,
         [property: JsonPropertyName("size")] long Size,
-        [property: JsonPropertyName("code")] int Code
+        [property: JsonPropertyName("code")] int Code,
+        [property: JsonPropertyName("bitRate")] int? BitRate = null,
+        [property: JsonPropertyName("bitDepth")] int? BitDepth = null,
+        [property: JsonPropertyName("length")] int? Length = null,
+        [property: JsonPropertyName("sampleRate")] int? SampleRate = null
     );
 }

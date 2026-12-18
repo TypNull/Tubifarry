@@ -20,7 +20,7 @@ public record SlskdDownloadFile(
     TimeSpan ElapsedTime,
     double PercentComplete,
     TimeSpan RemainingTime,
-    TimeSpan? EndedAt,
+    DateTime? EndedAt,
     int? PlaceInQueue = null,
     string? BatchId = null
 )
@@ -54,7 +54,7 @@ public record SlskdDownloadFile(
         ElapsedTime: file.TryGetProperty("elapsedTime", out JsonElement elapsedTime) && TimeSpan.TryParse(elapsedTime.GetString(), out TimeSpan et) ? et : TimeSpan.Zero,
         PercentComplete: file.TryGetProperty("percentComplete", out JsonElement percentComplete) ? percentComplete.GetDouble() : 0.0,
         RemainingTime: file.TryGetProperty("remainingTime", out JsonElement remainingTime) && TimeSpan.TryParse(remainingTime.GetString(), out TimeSpan rt) ? rt : TimeSpan.Zero,
-        EndedAt: file.TryGetProperty("endedAt", out JsonElement endedAt) && TimeSpan.TryParse(endedAt.GetString(), out TimeSpan ea) ? ea : null,
+        EndedAt: file.TryGetProperty("endedAt", out JsonElement endedAt) && DateTime.TryParse(endedAt.GetString(), out DateTime ea) ? ea.ToUniversalTime() : null,
         PlaceInQueue: file.TryGetProperty("placeInQueue", out JsonElement placeInQueue) && placeInQueue.ValueKind != JsonValueKind.Null ? placeInQueue.GetInt32() : null,
         BatchId: file.TryGetProperty("batchId", out JsonElement batchId) && batchId.ValueKind == JsonValueKind.String ? batchId.GetString() : null
     );

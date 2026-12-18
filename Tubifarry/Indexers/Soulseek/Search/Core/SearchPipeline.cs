@@ -1,5 +1,6 @@
 using NLog;
 using NzbDrone.Core.Indexers;
+using NzbDrone.Core.Indexers.Exceptions;
 using Tubifarry.Core.Utilities;
 using Tubifarry.Indexers.Soulseek.Search.Transformers;
 
@@ -85,10 +86,10 @@ public sealed class SearchPipeline : ISlskdSearchChain
 
         try
         {
-            var searchQuery = SearchQuery.FromContext(context) with { SearchText = query };
+            var searchQuery = SearchQuery.FromContext(context) with { SearchText = query, MinimumResponseFileCount = strategy.MinimumResponseFileCount };
             return searchExecutor(searchQuery).ToList();
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not (IndexerException or RequestLimitReachedException))
         {
             _logger.Error(ex, $"[{strategy.Name}] Error: '{query}'");
             return [];

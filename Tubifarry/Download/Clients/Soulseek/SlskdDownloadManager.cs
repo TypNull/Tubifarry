@@ -1,5 +1,6 @@
 using NLog;
 using NzbDrone.Common.Disk;
+using NzbDrone.Common.Http;
 using NzbDrone.Common.Instrumentation;
 using NzbDrone.Core.Datastore;
 using NzbDrone.Core.Download;
@@ -9,6 +10,7 @@ using NzbDrone.Core.Messaging.Events;
 using NzbDrone.Core.Parser.Model;
 using NzbDrone.Core.RemotePathMappings;
 using System.Collections.Concurrent;
+using System.Net;
 using System.Text.Json;
 using Tubifarry.Core.Model;
 using Tubifarry.Core.Telemetry;
@@ -33,8 +35,12 @@ public class SlskdDownloadManager : ISlskdDownloadManager
     private readonly ConcurrentDictionary<int, DateTime> _lastEventPollTimes = new();
     // Timestamp of the newest event already processed per definition ID.
     private readonly ConcurrentDictionary<int, DateTime> _lastEventTimestamps = new();
+    private readonly ConcurrentDictionary<int, ConcurrentDictionary<string, DateTime>> _seenEvents = new();
+    private const int EventPageSize = 50;
+    private static readonly TimeSpan _eventOverlap = TimeSpan.FromMinutes(1);
     // Latest settings snapshot per definition ID: used by event-triggered retry callbacks
     private readonly ConcurrentDictionary<int, SlskdProviderSettings> _settingsCache = new();
+    private readonly ConcurrentDictionary<int, bool> _nativeRetries = new();
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
     private static readonly TimeSpan _grabHistoryLifetime = TimeSpan.FromMinutes(1);
     private readonly ConcurrentDictionary<int, (SlskdGrabHistory History, DateTime CreatedAt)> _grabHistories = new();
@@ -81,6 +87,29 @@ public class SlskdDownloadManager : ISlskdDownloadManager
     {
         _settingsCache[definitionId] = settings;
 
+        try
+        {
+            return await StartDownloadAsync(remoteAlbum, definitionId, settings);
+        }
+        catch (Exception ex) when (ex is not DownloadClientException && SlskdHealth.IsTransportFailure(ex))
+        {
+            SlskdHealth.Invalidate(settings.BaseUrl);
+            throw new DownloadClientUnavailableException($"Slskd at {settings.BaseUrl} is unreachable: {ex.Message}", ex);
+        }
+        catch (HttpException ex) when (ex.Response?.StatusCode == HttpStatusCode.InternalServerError)
+        {
+            SlskdHealth.Invalidate(settings.BaseUrl);
+            SlskdHealthState health = await _apiClient.GetHealthAsync(settings);
+            if (!health.Ready)
+                throw new DownloadClientUnavailableException(health.Message, ex);
+            throw;
+        }
+    }
+
+    private async Task<string> StartDownloadAsync(RemoteAlbum remoteAlbum, int definitionId, SlskdProviderSettings settings)
+    {
+        await EnsureReadyAsync(definitionId, settings);
+
         SlskdDownloadItem item = new(remoteAlbum.Release) { ID = Guid.NewGuid().ToString("N"), GrabbedAt = DateTime.UtcNow };
         _logger.Trace($"Download initiated: {remoteAlbum.Release.Title} | Files: {item.FileData.Count}");
 
@@ -103,6 +132,9 @@ public class SlskdDownloadManager : ISlskdDownloadManager
 
             if (result.Failed.Count > 0)
                 _logger.Warn($"{result.Failed.Count} of {files.Count} files failed to enqueue for {username}: {string.Join("; ", result.Failed.Select(f => f.Message).Distinct())}");
+
+            foreach (SlskdEnqueueFailure failure in result.Failed)
+                item.AddEnqueueFailure(failure.Filename, failure.Message);
 
             item.BatchId = result.BatchId;
             item.EnqueueDestination = destination;
@@ -134,7 +166,8 @@ public class SlskdDownloadManager : ISlskdDownloadManager
         }
         catch (Exception ex)
         {
-            _logger.Error(ex, "Failed to update download items from Slskd. Returning cached items.");
+            SlskdHealth.Invalidate(settings.BaseUrl);
+            throw new DownloadClientUnavailableException("Failed to update download items from Slskd", ex);
         }
 
         TimeSpan? timeout = settings.GetTimeout();
@@ -182,11 +215,71 @@ public class SlskdDownloadManager : ISlskdDownloadManager
         if (item == null)
             return;
 
-        List<SlskdDownloadItem> otherItems = GetItemsForDef(definitionId).Where(i => !ReferenceEquals(i, item)).ToList();
+        Task[] retries = item.BeginRemoval();
+        try
+        {
+            List<SlskdDownloadItem> otherItems = GetItemsForDef(definitionId).Where(i => !ReferenceEquals(i, item)).ToList();
+
+            _apiClient.EnsureDestinationAsync(settings).GetAwaiter().GetResult();
+            WaitForRetriesAsync(item, retries).GetAwaiter().GetResult();
+            _transferCleaner.RemoveAsync(item, otherItems, settings).GetAwaiter().GetResult();
+            RemoveRetriedTransfersAsync(item, settings).GetAwaiter().GetResult();
+        }
+        catch (Exception)
+        {
+            item.CancelRemoval();
+            throw;
+        }
 
         _grabMatcher.MarkRemoved(item);
         RemoveItemFromDict(definitionId, clientItem.DownloadId);
-        _ = _transferCleaner.RemoveAsync(item, otherItems, settings);
+    }
+
+    private async Task WaitForRetriesAsync(SlskdDownloadItem item, Task[] retries)
+    {
+        try
+        {
+            await Task.WhenAll(retries);
+        }
+        catch (Exception ex)
+        {
+            _logger.Debug(ex, $"A retry of {item.ID} failed before removal");
+        }
+    }
+
+    private async Task RemoveRetriedTransfersAsync(SlskdDownloadItem item, SlskdProviderSettings settings)
+    {
+        if (item.Username == null || (item.RetryTransferIds.IsEmpty && item.RetryBatchIds.IsEmpty))
+            return;
+
+        SlskdUserTransfers? userTransfers = await _apiClient.GetUserTransfersAsync(settings, item.Username);
+        List<SlskdDownloadFile> remaining = (userTransfers?.Directories ?? [])
+            .SelectMany(d => d.Files ?? [])
+            .Where(item.IsRetryTransfer)
+            .ToList();
+
+        await _transferCleaner.RemoveTransfersAsync(item, remaining, settings);
+    }
+
+    public void EnsureReady(int definitionId, SlskdProviderSettings settings) =>
+        EnsureReadyAsync(definitionId, settings).GetAwaiter().GetResult();
+
+    private async Task EnsureReadyAsync(int definitionId, SlskdProviderSettings settings)
+    {
+        SlskdHealthState health = await _apiClient.GetHealthAsync(settings);
+        if (!health.Ready)
+            throw new DownloadClientUnavailableException(health.Message);
+
+        await _apiClient.EnsureDestinationAsync(settings);
+
+        try
+        {
+            _nativeRetries[definitionId] = (await _apiClient.GetOptionsAsync(settings))?.RetriesDownloads ?? false;
+        }
+        catch (Exception ex)
+        {
+            _logger.Debug(ex, "Reading slskd options failed");
+        }
     }
 
     private async Task RefreshAsync(int definitionId, SlskdProviderSettings settings)
@@ -213,6 +306,11 @@ public class SlskdDownloadManager : ISlskdDownloadManager
                 await PollEventsAsync(definitionId, settings);
                 _lastEventPollTimes[definitionId] = DateTime.UtcNow;
             }
+
+            _retryHandler.RetryDeferred(GetItemsForDef(definitionId), settings);
+
+            foreach (SlskdDownloadItem item in GetItemsForDef(definitionId).ToList())
+                PersistEnqueueFailures(item);
         }
         finally
         {
@@ -232,6 +330,10 @@ public class SlskdDownloadManager : ISlskdDownloadManager
             await ProcessUserTransfersAsync(definitionId, settings, userTransfers, history, currentIdSet);
 
         _logger.Debug($"[def={definitionId}] Polled {activeUsernames.Count} users | Tracked: {currentIdSet.Count}");
+
+        DateTime now = DateTime.UtcNow;
+        foreach (SlskdDownloadItem item in GetItemsForDef(definitionId).ToList())
+            item.UpdateMissingFiles(currentIdSet.Contains(item.ID) ? item.SlskdDownloadDirectory?.Files : null, now);
 
         if (settings.Inclusive)
         {
@@ -277,7 +379,7 @@ public class SlskdDownloadManager : ISlskdDownloadManager
         SlskdDestinationConfig? destinationConfig)
     {
         SlskdDownloadDirectory dir = group.Directory;
-        currentIdSet.Add(SlskdDownloadItem.GetStableMD5Id(dir.Files?.Select(f => f.Filename) ?? []));
+        currentIdSet.Add(SlskdDownloadItem.GetUserScopedId(username, dir.Files?.Select(f => f.Filename) ?? []));
 
         SlskdDownloadItem? item = group.Owner ?? TrackUnownedGroup(definitionId, username, group, settings.Inclusive);
         if (item == null)
@@ -296,11 +398,11 @@ public class SlskdDownloadManager : ISlskdDownloadManager
                 destinationConfig,
                 username,
                 firstFile,
-                item.BatchId,
-                item.BatchId != null ? item.ID : null);
+                item.BatchId);
         }
 
         item.SlskdDownloadDirectory = dir;
+        item.RecordRetryTransfers(dir.Files ?? []);
         _folderPostProcessor.Process(item, settings);
     }
 
@@ -314,11 +416,13 @@ public class SlskdDownloadManager : ISlskdDownloadManager
 
         SlskdDownloadItem? item = group.Grab != null
             ? new SlskdDownloadItem(group.Grab.Release) { ID = group.Grab.DownloadId, GrabbedAt = group.Grab.Date }
-            : inclusive ? new SlskdDownloadItem(CreateReleaseInfoFromDirectory(username, group.Directory)) : null;
+            : inclusive ? new SlskdDownloadItem(CreateReleaseInfoFromDirectory(username, group.Directory)) { ID = SlskdDownloadItem.GetUserScopedId(username, group.Directory.Files?.Select(f => f.Filename) ?? []) } : null;
 
         if (item == null)
             return null;
 
+        foreach (KeyValuePair<string, string> failure in SlskdGrabHistory.GetEnqueueFailures(group.Grab))
+            item.EnqueueFailures[failure.Key] = failure.Value;
         item.FolderProcessingDisabled = group.Grab != null && IsGrabFinished(group.Grab.DownloadId);
         _logger.Debug($"[def={definitionId}] Tracking {item.ID} ({item.ReleaseInfo.Title}) from {group.Directory.Files?.Count ?? 0} slskd transfers of {username}{(item.FolderProcessingDisabled ? "; already finished, folder processing disabled" : "")}");
         SubscribeStateChanges(item, definitionId);
@@ -328,22 +432,67 @@ public class SlskdDownloadManager : ISlskdDownloadManager
 
     private async Task PollEventsAsync(int definitionId, SlskdProviderSettings settings)
     {
-        (List<SlskdEventRecord> events, _) = await _apiClient.GetEventsAsync(settings, 0, 50);
-        if (events.Count == 0)
-            return;
-
-        DateTime newest = events.Max(e => e.Timestamp);
-
-        if (!_lastEventTimestamps.TryGetValue(definitionId, out DateTime lastSeen))
+        ConcurrentDictionary<string, DateTime> seen = _seenEvents.GetOrAdd(definitionId, _ => new ConcurrentDictionary<string, DateTime>());
+        bool firstPoll = !_lastEventTimestamps.TryGetValue(definitionId, out DateTime lastSeen);
+        if (firstPoll)
         {
-            _lastEventTimestamps[definitionId] = newest;
-            return;
+            List<DateTime> grabTimes = GetItemsForDef(definitionId)
+                .Select(i => ToUtc(i.GrabbedAt))
+                .Where(t => t != DateTime.MinValue)
+                .ToList();
+
+            if (grabTimes.Count == 0)
+            {
+                (List<SlskdEventRecord> latest, _) = await _apiClient.GetEventsAsync(settings, 0, EventPageSize);
+                if (latest.Count == 0)
+                    return;
+
+                foreach (SlskdEventRecord record in latest)
+                    seen[GetEventKey(record)] = ToUtc(record.Timestamp);
+                _lastEventTimestamps[definitionId] = latest.Max(e => ToUtc(e.Timestamp));
+                return;
+            }
+
+            lastSeen = grabTimes.Min() - _eventOverlap;
+        }
+        List<SlskdEventRecord> pending = [];
+        DateTime newest = lastSeen;
+
+        for (int offset = 0; ; offset += EventPageSize)
+        {
+            (List<SlskdEventRecord> events, _) = await _apiClient.GetEventsAsync(settings, offset, EventPageSize);
+            if (events.Count == 0)
+                break;
+
+            bool reachedSeen = false;
+            foreach (SlskdEventRecord record in events)
+            {
+                DateTime timestamp = ToUtc(record.Timestamp);
+                if (timestamp > newest)
+                    newest = timestamp;
+
+                if (timestamp < lastSeen)
+                {
+                    reachedSeen = true;
+                    continue;
+                }
+
+                if (seen.ContainsKey(GetEventKey(record)))
+                {
+                    reachedSeen = true;
+                    continue;
+                }
+
+                pending.Add(record);
+            }
+
+            if (reachedSeen || events.Count < EventPageSize)
+                break;
         }
 
-        foreach (SlskdEventRecord record in events
-            .Where(e => e.Timestamp > lastSeen)
-            .OrderBy(e => e.Timestamp))
+        foreach (SlskdEventRecord record in pending.DistinctBy(GetEventKey).OrderBy(e => ToUtc(e.Timestamp)))
         {
+            seen[GetEventKey(record)] = ToUtc(record.Timestamp);
             try
             {
                 await HandleEventAsync(definitionId, settings, record);
@@ -354,9 +503,24 @@ public class SlskdDownloadManager : ISlskdDownloadManager
             }
         }
 
-        if (newest > lastSeen)
-            _lastEventTimestamps[definitionId] = newest;
+        if (firstPoll && pending.Count > 0)
+            _logger.Debug($"[def={definitionId}] Replayed {pending.Count} slskd events since {lastSeen:u}");
+
+        _lastEventTimestamps[definitionId] = newest;
+
+        foreach (KeyValuePair<string, DateTime> entry in seen.Where(e => e.Value < newest - _eventOverlap).ToList())
+            seen.TryRemove(entry.Key, out _);
     }
+
+    private static string GetEventKey(SlskdEventRecord record) =>
+        record.Id != Guid.Empty ? record.Id.ToString("N") : $"{ToUtc(record.Timestamp):O}|{record.Data}";
+
+    private static DateTime ToUtc(DateTime value) => value.Kind switch
+    {
+        DateTimeKind.Local => value.ToUniversalTime(),
+        DateTimeKind.Unspecified => DateTime.SpecifyKind(value, DateTimeKind.Utc),
+        _ => value
+    };
 
     private async Task HandleEventAsync(int definitionId, SlskdProviderSettings settings, SlskdEventRecord record)
     {
@@ -379,8 +543,13 @@ public class SlskdDownloadManager : ISlskdDownloadManager
             SlskdDownloadItem? item = items.FirstOrDefault();
             if (item != null)
             {
-                if (items.Count == 1)
-                    item.ConfirmedSubdirectory ??= SlskdPathResolver.MakeRelativeToDownloads(settings.DownloadPath, localDir);
+                List<SlskdDownloadItem> owners = items.Where(i => IsAfterOwnRequests(i, record.Timestamp)).ToList();
+                if (owners.Count == 1 && owners[0].ConfirmedSubdirectory == null)
+                {
+                    item = owners[0];
+                    item.ConfirmedSubdirectory = SlskdPathResolver.MakeRelativeToDownloads(settings.DownloadPath, localDir);
+                    item.ConfirmedByDirectoryEvent = item.ConfirmedSubdirectory != null;
+                }
 
                 _logger.Trace($"[def={definitionId}] Event DownloadDirectoryComplete: {remoteDir} by {username} -> {item.ConfirmedSubdirectory ?? "<unresolved>"}");
 
@@ -410,15 +579,63 @@ public class SlskdDownloadManager : ISlskdDownloadManager
             if (subdirectory == null)
                 return;
 
+            string? transferId = GetString(transferEl, "id");
             SlskdDownloadItem? item = _grabMatcher.FindOwner(GetItemsForDef(definitionId), username, remoteFilename, batchId, requestedAt);
-            if (item != null)
-                SlskdLocalFiles.Record(item, settings, remoteFilename, localFilename);
+            if (item == null || !IsOwnTransfer(item, remoteFilename, transferId))
+                return;
 
-            if (item != null && item.ConfirmedSubdirectory == null)
+            SlskdLocalFiles.Record(item, settings, remoteFilename, localFilename);
+
+            bool verified = !string.IsNullOrEmpty(transferId) &&
+                item.FileStates.TryGetValue(remoteFilename, out SlskdFileState? ownState) &&
+                string.Equals(ownState.File.Id, transferId, StringComparison.OrdinalIgnoreCase);
+
+            if (item.ConfirmedSubdirectory == null || (verified && item.ConfirmedByDirectoryEvent && item.ConfirmedSubdirectory != subdirectory))
             {
                 item.ConfirmedSubdirectory = subdirectory;
+                item.ConfirmedByDirectoryEvent = false;
                 _logger.Debug($"[def={definitionId}] Confirmed subdirectory from DownloadFileComplete: '{subdirectory}' for {item.ID}");
             }
+        }
+    }
+
+    private static bool IsAfterOwnRequests(SlskdDownloadItem item, DateTime eventTime)
+    {
+        DateTime earliest = item.FileStates.Values
+            .Select(fs => ToUtc(fs.File.RequestedAt))
+            .Where(t => t != DateTime.MinValue)
+            .DefaultIfEmpty(ToUtc(item.GrabbedAt))
+            .Min();
+
+        return earliest != DateTime.MinValue && ToUtc(eventTime) >= earliest;
+    }
+
+    private static bool IsOwnTransfer(SlskdDownloadItem item, string remoteFilename, string? transferId) =>
+        string.IsNullOrEmpty(transferId) ||
+        !item.FileStates.TryGetValue(remoteFilename, out SlskdFileState? fileState) ||
+        string.Equals(fileState.File.Id, transferId, StringComparison.OrdinalIgnoreCase);
+
+    private void PersistEnqueueFailures(SlskdDownloadItem item)
+    {
+        if (!item.TryGetUnpersistedEnqueueFailures(out Dictionary<string, string> failures, out int version))
+            return;
+
+        try
+        {
+            DownloadHistory? grab = _downloadHistoryRepository.FindByDownloadId(item.ID)
+                .FirstOrDefault(h => h.EventType == DownloadHistoryEventType.DownloadGrabbed);
+            if (grab == null)
+                return;
+
+            grab.Data ??= [];
+            grab.Data[SlskdGrabHistory.EnqueueFailuresKey] = SlskdGrabHistory.SerializeEnqueueFailures(failures);
+            _grabRepository.SetFields(grab, h => h.Data);
+            item.MarkEnqueueFailuresPersisted(version);
+            _logger.Debug($"Stored {failures.Count} failed slskd enqueues with grab {item.ID}");
+        }
+        catch (Exception ex)
+        {
+            _logger.Debug(ex, $"Storing failed slskd enqueues for {item.ID} failed");
         }
     }
 
@@ -447,7 +664,7 @@ public class SlskdDownloadManager : ISlskdDownloadManager
             return false;
 
         string normalized = remoteDir.Replace('/', '\\').TrimEnd('\\');
-        return item.FileData.Any(f => string.Equals(SlskdFolderNaming.GetParentDirectory(f.Filename), normalized, StringComparison.OrdinalIgnoreCase));
+        return item.FileData.Any(f => item.IsOwnedFile(f.Filename) && string.Equals(SlskdFolderNaming.GetParentDirectory(f.Filename), normalized, StringComparison.OrdinalIgnoreCase));
     }
 
     private void EmitCompletionSpan(SlskdDownloadItem item, SlskdStatusResolver.DownloadStatus resolved)
@@ -479,7 +696,7 @@ public class SlskdDownloadManager : ISlskdDownloadManager
         item.FileStateChanged += (sender, fileState) =>
         {
             if (_settingsCache.TryGetValue(definitionId, out SlskdProviderSettings? s))
-                _retryHandler.OnFileStateChanged(sender as SlskdDownloadItem, fileState, s);
+                _retryHandler.OnFileStateChanged(sender as SlskdDownloadItem, fileState, s, _nativeRetries.GetValueOrDefault(definitionId));
         };
     }
 

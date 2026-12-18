@@ -94,6 +94,7 @@ public sealed record SearchQuery
     public IReadOnlyList<string> Tracks { get; init; } = [];
     public IReadOnlyList<int> TrackDurations { get; init; } = [];
     public string? SearchText { get; init; }
+    public int? MinimumResponseFileCount { get; init; }
 
     public static SearchQuery FromContext(SearchContext context) => new()
     {

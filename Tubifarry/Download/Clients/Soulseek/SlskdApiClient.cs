@@ -1,6 +1,8 @@
 using FluentValidation.Results;
 using NzbDrone.Common.Http;
 using NzbDrone.Core.Download.Clients;
+using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net;
 using System.Text.Json;
 using Tubifarry.Download.Clients.Soulseek.Models;
@@ -10,7 +12,9 @@ namespace Tubifarry.Download.Clients.Soulseek;
 
 public class SlskdApiClient(IHttpClient httpClient) : ISlskdApiClient
 {
+    private static readonly TimeSpan _optionsCacheLifetime = TimeSpan.FromMinutes(5);
     private readonly SemaphoreSlim _enqueueLimiter = new(2, 2);
+    private readonly ConcurrentDictionary<string, (SlskdOptions Options, DateTime FetchedAt)> _optionsCache = new(StringComparer.OrdinalIgnoreCase);
 
     public async Task<SlskdEnqueueResult> EnqueueDownloadAsync(
         SlskdProviderSettings settings, string username, IEnumerable<(string Filename, long Size)> files, string? externalId = null, string? destination = null)
@@ -34,7 +38,7 @@ public class SlskdApiClient(IHttpClient httpClient) : ISlskdApiClient
             if (response.StatusCode != HttpStatusCode.Created)
                 throw new DownloadClientException($"Enqueue failed for {username}. Status: {response.StatusCode}");
 
-            return new SlskdEnqueueResult(null, fileList.Select(f => f.Filename).ToList(), []);
+            return ParseLegacyResponse(fileList, response.Content);
         }
         finally
         {
@@ -81,6 +85,12 @@ public class SlskdApiClient(IHttpClient httpClient) : ISlskdApiClient
                     await Task.Delay(TimeSpan.FromSeconds(2));
                     continue;
 
+                case HttpStatusCode.InternalServerError:
+                case HttpStatusCode.BadGateway:
+                case HttpStatusCode.ServiceUnavailable:
+                case HttpStatusCode.GatewayTimeout:
+                    throw new HttpException(request, response);
+
                 default:
                     throw new DownloadClientException($"Batch enqueue failed for {username}. Status: {response.StatusCode}");
             }
@@ -102,6 +112,44 @@ public class SlskdApiClient(IHttpClient httpClient) : ISlskdApiClient
         List<string> enqueued = files.Select(f => f.Filename).Where(f => !failedNames.Contains(f)).ToList();
 
         return new SlskdEnqueueResult(batchId, enqueued, failures);
+    }
+
+    private static SlskdEnqueueResult ParseLegacyResponse(List<(string Filename, long Size)> files, string? content)
+    {
+        List<SlskdEnqueueFailure> failures = [];
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(content))
+            {
+                using JsonDocument doc = JsonDocument.Parse(content);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty("failed", out JsonElement failedEl) &&
+                    failedEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement failure in failedEl.EnumerateArray())
+                    {
+                        string? filename = failure.ValueKind switch
+                        {
+                            JsonValueKind.String => failure.GetString(),
+                            JsonValueKind.Object when failure.TryGetProperty("filename", out JsonElement f) && f.ValueKind == JsonValueKind.String => f.GetString(),
+                            _ => null
+                        };
+                        string message = failure.ValueKind == JsonValueKind.Object && failure.TryGetProperty("message", out JsonElement m) && m.ValueKind == JsonValueKind.String
+                            ? m.GetString() ?? "Failed to enqueue"
+                            : "Failed to enqueue";
+
+                        if (!string.IsNullOrEmpty(filename))
+                            failures.Add(new SlskdEnqueueFailure(filename, message));
+                    }
+                }
+            }
+        }
+        catch (JsonException)
+        {
+        }
+
+        HashSet<string> failedNames = failures.Select(f => f.Filename).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return new SlskdEnqueueResult(null, files.Select(f => f.Filename).Where(f => !failedNames.Contains(f)).ToList(), failures);
     }
 
     private static bool IsEndpointMissing(HttpResponse response) =>
@@ -139,8 +187,11 @@ public class SlskdApiClient(IHttpClient httpClient) : ISlskdApiClient
         request.SuppressHttpError = true;
         HttpResponse response = await httpClient.ExecuteAsync(request);
 
-        if (response.StatusCode != HttpStatusCode.OK)
+        if (response.StatusCode == HttpStatusCode.NotFound)
             return null;
+
+        if (response.StatusCode != HttpStatusCode.OK)
+            throw new DownloadClientException($"Fetching transfers of {username} failed. Status: {response.StatusCode}");
 
         using JsonDocument doc = JsonDocument.Parse(response.Content);
         doc.RootElement.TryGetProperty("directories", out JsonElement dirsEl);
@@ -217,7 +268,19 @@ public class SlskdApiClient(IHttpClient httpClient) : ISlskdApiClient
     public async Task<string?> GetDownloadPathAsync(SlskdProviderSettings settings) =>
         (await GetDestinationConfigAsync(settings))?.DownloadsDirectory;
 
-    public async Task<SlskdDestinationConfig?> GetDestinationConfigAsync(SlskdProviderSettings settings)
+    public async Task<SlskdDestinationConfig?> GetDestinationConfigAsync(SlskdProviderSettings settings) =>
+        (await FetchOptionsAsync(settings))?.Destination;
+
+    public async Task<SlskdOptions?> GetOptionsAsync(SlskdProviderSettings settings)
+    {
+        string key = settings.BaseUrl.TrimEnd('/');
+        if (_optionsCache.TryGetValue(key, out (SlskdOptions Options, DateTime FetchedAt) cached) && DateTime.UtcNow - cached.FetchedAt < _optionsCacheLifetime)
+            return cached.Options;
+
+        return await FetchOptionsAsync(settings);
+    }
+
+    private async Task<SlskdOptions?> FetchOptionsAsync(SlskdProviderSettings settings)
     {
         HttpResponse response = await httpClient.ExecuteAsync(BuildRequest(settings, "/api/v0/options"));
 
@@ -225,8 +288,30 @@ public class SlskdApiClient(IHttpClient httpClient) : ISlskdApiClient
             return null;
 
         using JsonDocument doc = JsonDocument.Parse(response.Content);
-        return SlskdDestinationConfig.FromOptions(doc.RootElement);
+        SlskdOptions options = SlskdOptions.FromOptions(doc.RootElement);
+        _optionsCache[settings.BaseUrl.TrimEnd('/')] = (options, DateTime.UtcNow);
+        return options;
     }
+
+    public Task<SlskdHealthState> GetHealthAsync(SlskdProviderSettings settings) =>
+        SlskdHealth.GetAsync(httpClient, settings.BaseUrl, settings.ApiKey);
+
+    public async Task EnsureDestinationAsync(SlskdProviderSettings settings)
+    {
+        if (!string.IsNullOrEmpty(settings.DownloadPath))
+            return;
+
+        if ((await GetOptionsAsync(settings))?.Destination is not SlskdDestinationConfig config)
+            return;
+
+        settings.IsLocalhost = IsLocalhostUrl(settings.BaseUrl);
+        settings.DownloadPath = config.DownloadsDirectory;
+        settings.SubdirectoryPattern = config.SubdirectoryPattern;
+    }
+
+    private static bool IsLocalhostUrl(string baseUrl) =>
+        Uri.TryCreate(baseUrl, UriKind.Absolute, out Uri? uri) &&
+        (uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) || (IPAddress.TryParse(uri.Host, out IPAddress? ip) && IPAddress.IsLoopback(ip)));
 
     public async Task<ValidationFailure?> TestConnectionAsync(SlskdProviderSettings settings)
     {
@@ -258,9 +343,8 @@ public class SlskdApiClient(IHttpClient httpClient) : ISlskdApiClient
                 !serverEl.TryGetProperty("state", out JsonElement stateEl))
                 return new ValidationFailure("BaseUrl", "Failed to parse Slskd response: missing 'server' or 'state'.");
 
-            string? serverState = stateEl.GetString();
-            if (string.IsNullOrEmpty(serverState) || !serverState.Contains("Connected"))
-                return new ValidationFailure("BaseUrl", $"Slskd server is not connected. State: {serverState}");
+            if (!SlskdHealth.IsLoggedIn(serverEl))
+                return new ValidationFailure("BaseUrl", $"Slskd is not logged in to the Soulseek server. State: {stateEl}");
 
             SlskdDestinationConfig? destinationConfig = await GetDestinationConfigAsync(settings);
             settings.DownloadPath = destinationConfig?.DownloadsDirectory ?? string.Empty;
@@ -306,7 +390,7 @@ public class SlskdApiClient(IHttpClient httpClient) : ISlskdApiClient
             records.Add(new SlskdEventRecord
             {
                 Id = el.TryGetProperty("id", out JsonElement id) && Guid.TryParse(id.GetString(), out Guid g) ? g : Guid.Empty,
-                Timestamp = el.TryGetProperty("timestamp", out JsonElement ts) && DateTime.TryParse(ts.GetString(), out DateTime dt) ? dt : DateTime.MinValue,
+                Timestamp = el.TryGetProperty("timestamp", out JsonElement ts) && DateTime.TryParse(ts.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out DateTime dt) ? dt : DateTime.MinValue,
                 Type = el.TryGetProperty("type", out JsonElement type) ? type.GetString() ?? "" : "",
                 Data = el.TryGetProperty("data", out JsonElement data) ? data.GetString() ?? "" : "",
             });

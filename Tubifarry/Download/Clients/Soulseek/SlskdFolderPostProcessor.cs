@@ -18,39 +18,46 @@ public class SlskdFolderPostProcessor(SlskdLocalFiles localFiles, IDiskProvider 
     public void Process(SlskdDownloadItem item, SlskdProviderSettings settings)
     {
         if (item.FolderProcessingDisabled)
+        {
+            item.PostProcessDeferredSince = null;
             return;
+        }
 
-        MergeSplitDiscFolders(item, settings);
-        NormalizeAlbumFolderName(item, settings);
+        bool deferred = MergeSplitDiscFolders(item, settings);
+        deferred |= NormalizeAlbumFolderName(item, settings);
+        if (!deferred || item.FolderProcessingDisabled)
+            item.PostProcessDeferredSince = null;
     }
 
-    private void MergeSplitDiscFolders(SlskdDownloadItem item, SlskdProviderSettings settings)
+    private bool MergeSplitDiscFolders(SlskdDownloadItem item, SlskdProviderSettings settings)
     {
         if (item.BatchId != null || item.DiscMergeScheduled || !IsCompleted(item))
-            return;
+            return false;
 
         List<string> parents = SlskdFolderNaming.GetParentDirectories(item.FileData.Select(f => f.Filename));
         if (parents.Count < 2)
-            return;
+            return false;
 
         HashSet<string> albums = parents.Select(SlskdTextProcessor.GetMergedDirectoryKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (albums.Count != 1 || albums.SetEquals(parents))
-            return;
+            return false;
 
         string albumLeaf = SlskdFolderNaming.GetLeaf(albums.Single());
         string album = SlskdFolderNaming.SanitizeFolderName(albumLeaf);
         if (album.Length == 0)
-            return;
+            return false;
 
         OsPath root = _localFiles.GetRoot(settings);
         if (SlskdFolderNaming.Combine(root, album) is not OsPath albumPath)
-            return;
+            return false;
 
-        List<(string Leaf, string Name, SlskdDownloadFile File, List<OsPath> Folders)> discFiles = SlskdLocalFiles.GetCompletedFiles(item)
+        List<(string Leaf, string Name, SlskdDownloadFile File)> discFiles = SlskdLocalFiles.GetCompletedFiles(item)
             .Select(f => (Leaf: SlskdFolderNaming.GetLeaf(SlskdFolderNaming.GetParentDirectory(f.Filename)), Name: SlskdFolderNaming.GetFileName(f.Filename), File: f))
             .Where(d => d.Leaf.Length > 0 && !d.Leaf.Equals(albumLeaf, StringComparison.OrdinalIgnoreCase) && SlskdFolderNaming.IsSafeSegment(d.Name))
-            .Select(d => (d.Leaf, d.Name, d.File, Folders: _localFiles.GetFolders(item, settings, d.File).Prepend(root + new OsPath(d.Leaf)).Distinct().ToList()))
             .ToList();
+
+        if (AwaitingRecordedPaths(item, discFiles.Select(d => d.File)))
+            return true;
 
         item.DiscMergeScheduled = true;
 
@@ -67,12 +74,12 @@ public class SlskdFolderPostProcessor(SlskdLocalFiles localFiles, IDiskProvider 
                 List<string> leftOver = [];
                 List<string> missing = [];
                 int placed = 0;
-                foreach ((string leaf, string name, SlskdDownloadFile file, List<OsPath> folders) in discFiles)
+                foreach ((string leaf, string name, SlskdDownloadFile file) in discFiles)
                 {
                     string prefixedName = $"{leaf} - {name}";
                     OsPath plain = albumPath + new OsPath(name);
                     OsPath prefixed = albumPath + new OsPath(prefixedName);
-                    string? source = _localFiles.Resolve(item, root, folders, file);
+                    string? source = _localFiles.ResolveRecorded(item, root, file);
 
                     if (source == null)
                     {
@@ -92,7 +99,7 @@ public class SlskdFolderPostProcessor(SlskdLocalFiles localFiles, IDiskProvider 
                     }
 
                     _diskProvider.MoveFile(source, target.FullPath);
-                    item.LocalFiles[file.Filename] = $"{album}/{(usePrefix ? prefixedName : name)}";
+                    SlskdLocalFiles.RecordMove(item, file.Filename, $"{album}/{(usePrefix ? prefixedName : name)}");
                     placed++;
                 }
 
@@ -117,6 +124,7 @@ public class SlskdFolderPostProcessor(SlskdLocalFiles localFiles, IDiskProvider 
                 }
 
                 item.ConfirmedSubdirectory = album;
+                item.ConfirmedByDirectoryEvent = false;
                 _logger.Debug($"Merged {placed} files of {item.ID} into '{album}'");
             }
             catch (Exception ex)
@@ -125,33 +133,38 @@ public class SlskdFolderPostProcessor(SlskdLocalFiles localFiles, IDiskProvider 
                 _logger.Error(ex, $"Disc merge failed for {item.ID}");
             }
         }));
+
+        return false;
     }
 
-    private void NormalizeAlbumFolderName(SlskdDownloadItem item, SlskdProviderSettings settings)
+    private bool NormalizeAlbumFolderName(SlskdDownloadItem item, SlskdProviderSettings settings)
     {
         if (item.BatchId != null || item.DiscMergeScheduled || item.FolderRenameScheduled ||
             item.DerivedSubdirectory != null || !IsCompleted(item) ||
             item.SlskdDownloadDirectory?.Directory is not { Length: > 0 } directory)
-            return;
+            return false;
 
         string leaf = SlskdFolderNaming.GetLeaf(directory);
         if (leaf.Length == 0 || (item.ConfirmedSubdirectory != null && !item.ConfirmedSubdirectory.Equals(leaf, StringComparison.OrdinalIgnoreCase)))
-            return;
+            return false;
 
         string? renamed = SlskdFolderNaming.GetDownloadDestination(item.FileData.Select(f => f.Filename), item.ReleaseInfo.Artist, item.ReleaseInfo.Album);
         if (renamed == null || renamed.Equals(leaf, StringComparison.OrdinalIgnoreCase))
-            return;
+            return false;
 
         OsPath root = _localFiles.GetRoot(settings);
         if (SlskdFolderNaming.Combine(root, leaf) is not OsPath source || SlskdFolderNaming.Combine(root, renamed) is not OsPath target)
-            return;
+            return false;
 
-        item.FolderRenameScheduled = true;
-        List<(SlskdDownloadFile File, string Name, List<OsPath> Folders)> files = SlskdLocalFiles.GetCompletedFiles(item)
+        List<(SlskdDownloadFile File, string Name)> files = SlskdLocalFiles.GetCompletedFiles(item)
             .Select(f => (File: f, Name: SlskdFolderNaming.GetFileName(f.Filename)))
             .Where(f => SlskdFolderNaming.IsSafeSegment(f.Name))
-            .Select(f => (f.File, f.Name, Folders: _localFiles.GetFolders(item, settings, f.File).Prepend(source).Distinct().ToList()))
             .ToList();
+
+        if (AwaitingRecordedPaths(item, files.Select(f => f.File)))
+            return true;
+
+        item.FolderRenameScheduled = true;
 
         item.PostProcessTasks.Add(Task.Run(async () =>
         {
@@ -160,7 +173,7 @@ public class SlskdFolderPostProcessor(SlskdLocalFiles localFiles, IDiskProvider 
                 List<(SlskdDownloadFile File, string Name, string? Source)> resolved;
                 for (int attempt = 1; ; attempt++)
                 {
-                    resolved = files.Select(f => (f.File, f.Name, Source: _localFiles.Resolve(item, root, f.Folders, f.File))).ToList();
+                    resolved = files.Select(f => (f.File, f.Name, Source: _localFiles.ResolveRecorded(item, root, f.File))).ToList();
                     List<string> missing = resolved
                         .Where(r => r.Source == null && !IsPresent(target + new OsPath(r.Name), r.File.Size))
                         .Select(r => r.Name)
@@ -206,7 +219,7 @@ public class SlskdFolderPostProcessor(SlskdLocalFiles localFiles, IDiskProvider 
                     }
 
                     _diskProvider.MoveFile(from, to.FullPath);
-                    item.LocalFiles[file.Filename] = $"{renamed}/{name}";
+                    SlskdLocalFiles.RecordMove(item, file.Filename, $"{renamed}/{name}");
                     moved++;
                 }
 
@@ -220,6 +233,7 @@ public class SlskdFolderPostProcessor(SlskdLocalFiles localFiles, IDiskProvider 
                 }
 
                 item.ConfirmedSubdirectory = renamed;
+                item.ConfirmedByDirectoryEvent = false;
                 _logger.Debug($"Moved {moved} files of {item.ID}: '{leaf}' -> '{renamed}'");
             }
             catch (Exception ex)
@@ -227,6 +241,24 @@ public class SlskdFolderPostProcessor(SlskdLocalFiles localFiles, IDiskProvider 
                 _logger.Error(ex, $"Folder normalization failed for {item.ID}; leaving files in place");
             }
         }));
+
+        return false;
+    }
+
+    private bool AwaitingRecordedPaths(SlskdDownloadItem item, IEnumerable<SlskdDownloadFile> files)
+    {
+        if (files.All(f => item.LocalFiles.ContainsKey(f.Filename)))
+            return false;
+
+        DateTime now = DateTime.UtcNow;
+        item.PostProcessDeferredSince ??= now;
+        if (now - item.PostProcessDeferredSince.Value < SlskdDownloadItem.PostProcessWait)
+            return true;
+
+        item.FolderProcessingDisabled = true;
+        item.PostProcessDeferredSince = null;
+        _logger.Warn($"Skipping folder post-processing for {item.ID}: slskd did not report where all of its files were saved");
+        return true;
     }
 
     private void DeleteIfEmpty(OsPath folder, OsPath root)

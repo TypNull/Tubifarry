@@ -8,6 +8,7 @@ using NzbDrone.Core.Indexers;
 using NzbDrone.Core.Localization;
 using NzbDrone.Core.Parser.Model;
 using NzbDrone.Core.RemotePathMappings;
+using NzbDrone.Core.Validation;
 
 namespace Tubifarry.Download.Clients.Soulseek;
 
@@ -39,6 +40,7 @@ public class SlskdClient : DownloadClientBase<SlskdProviderSettings>
     public override IEnumerable<DownloadClientItem> GetItems()
     {
         DownloadClientItemClientInfo clientInfo = DownloadClientItemClientInfo.FromDownloadClient(this, false);
+        _manager.EnsureReady(Definition.Id, Settings);
         foreach (DownloadClientItem item in _manager.GetItems(Definition.Id, Settings, GetRemoteToLocal()))
         {
             item.DownloadClientInfo = clientInfo;
@@ -49,16 +51,39 @@ public class SlskdClient : DownloadClientBase<SlskdProviderSettings>
     public override void RemoveItem(DownloadClientItem clientItem, bool deleteData) =>
         _manager.RemoveItem(clientItem, deleteData, Definition.Id, Settings);
 
-    public override DownloadClientInfo GetStatus() => new()
+    public override DownloadClientInfo GetStatus()
     {
-        IsLocalhost = Settings.IsLocalhost,
-        OutputRootFolders = [_remotePathMappingService.RemapRemoteToLocal(Settings.Host, new OsPath(Settings.DownloadPath))]
-    };
+        try
+        {
+            _apiClient.EnsureDestinationAsync(Settings).GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            _logger.Debug(ex, "Reading the download folder from Slskd failed");
+        }
+
+        return new()
+        {
+            IsLocalhost = Settings.IsLocalhost,
+            OutputRootFolders = [_remotePathMappingService.RemapRemoteToLocal(Settings.Host, new OsPath(Settings.DownloadPath))]
+        };
+    }
 
     protected override void Test(List<ValidationFailure> failures)
     {
         if (_apiClient.TestConnectionAsync(Settings).GetAwaiter().GetResult() is ValidationFailure failure)
+        {
             failures.Add(failure);
+            return;
+        }
+
+        if (Settings.RetryAttempts > 0 && _apiClient.GetOptionsAsync(Settings).GetAwaiter().GetResult() is { RetriesDownloads: true } options)
+        {
+            failures.Add(new NzbDroneValidationFailure("RetryAttempts", $"Slskd already retries errored and timed out transfers ({options.DownloadRetryAttempts} attempts). Retry Attempts here only apply to rejected or aborted transfers.")
+            {
+                IsWarning = true
+            });
+        }
     }
 
     private OsPath GetRemoteToLocal() =>

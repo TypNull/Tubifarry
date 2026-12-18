@@ -26,13 +26,20 @@ public class SlskdFileState(SlskdDownloadFile file)
     public int RetryCount { get; private set; }
     private bool _retried = false;
     public int MaxRetryCount { get; private set; } = 1;
+    public bool RetryDeferred { get; set; }
+    public DateTime RetryNotBefore { get; private set; }
+    public DateTime NativeRetryUntil { get; set; }
+    public int FailedSubmissions { get; private set; }
+    public bool RetriesExhausted { get; private set; }
     public string State => File.State;
     public string PreviousState { get; private set; } = "Requested";
+
+    public bool AwaitsNativeRetry => DateTime.UtcNow < NativeRetryUntil;
 
     public DownloadItemStatus GetStatus()
     {
         DownloadItemStatus status = GetStatus(State);
-        if ((status == DownloadItemStatus.Failed && RetryCount < MaxRetryCount) || _retried)
+        if ((status == DownloadItemStatus.Failed && (RetryCount < MaxRetryCount || AwaitsNativeRetry)) || _retried)
             return DownloadItemStatus.Warning;
         return status;
     }
@@ -75,5 +82,26 @@ public class SlskdFileState(SlskdDownloadFile file)
     {
         _retried = true;
         RetryCount++;
+        FailedSubmissions = 0;
+    }
+
+    public void DeferRetry(TimeSpan delay)
+    {
+        RetryDeferred = true;
+        RetryNotBefore = DateTime.UtcNow + delay;
+    }
+
+    public void RecordFailedSubmission(int limit, TimeSpan delay)
+    {
+        FailedSubmissions++;
+        if (FailedSubmissions < limit)
+        {
+            DeferRetry(delay * FailedSubmissions);
+            return;
+        }
+
+        RetriesExhausted = true;
+        RetryDeferred = false;
+        MaxRetryCount = RetryCount;
     }
 }

@@ -19,6 +19,7 @@ namespace Tubifarry.Indexers.Soulseek
     {
         private static readonly TimeSpan SearchStartupGrace = TimeSpan.FromSeconds(2);
         private static readonly TimeSpan SearchDrainGrace = TimeSpan.FromSeconds(20);
+        private static readonly TimeSpan SearchQueueGrace = TimeSpan.FromMinutes(2);
         private static readonly JsonSerializerOptions _jsonOptions = new() { PropertyNameCaseInsensitive = true };
         private readonly SlskdIndexer _indexer;
         private readonly Logger _logger;
@@ -152,6 +153,11 @@ namespace Tubifarry.Indexers.Soulseek
                 _sentry.FinishSpan(span, SpanStatus.ResourceExhausted);
                 throw;
             }
+            catch (SlskdUnavailableException)
+            {
+                _sentry.FinishSpan(span, SpanStatus.Unavailable);
+                throw;
+            }
             catch (Exception ex)
             {
                 _logger.Error(ex, $"Error executing search: {searchText}");
@@ -179,6 +185,10 @@ namespace Tubifarry.Indexers.Soulseek
 
         private async Task<IndexerRequest?> GetRequestsAsync(SearchQuery query, string searchText)
         {
+            SlskdHealthState health = await SlskdHealth.GetAsync(_client, Settings.BaseUrl, Settings.ApiKey);
+            if (!health.Ready)
+                throw new SlskdUnavailableException(health.Message);
+
             SemaphoreSlim limiter = GetSearchLimiter();
             await limiter.WaitAsync();
 
@@ -200,7 +210,7 @@ namespace Tubifarry.Indexers.Soulseek
 
                         _logger.Debug($"Search: {searchText}");
 
-                        SlskdSearchRequestBody searchData = CreateSearchData(searchText, GetFewestTracks(query));
+                        SlskdSearchRequestBody searchData = CreateSearchData(searchText, GetFewestTracks(query), query.MinimumResponseFileCount);
                         string searchId = searchData.Id;
                         HttpRequest searchRequest = CreateSearchRequest(searchData);
 
@@ -222,13 +232,12 @@ namespace Tubifarry.Indexers.Soulseek
                         dynamic request = CreateResultRequest(searchId, query);
                         return new IndexerRequest(request);
                     }
-                    catch (HttpException ex) when (ex.Response.StatusCode == HttpStatusCode.Conflict)
+                    catch (HttpException ex) when (ex.Response?.StatusCode == HttpStatusCode.Conflict)
                     {
-                        throw new RequestLimitReachedException(
-                            "Soulseek client is not connected (temporarily banned or disconnected). Indexer disabled.",
-                            TimeSpan.FromMinutes(15));
+                        SlskdHealth.Invalidate(Settings.BaseUrl);
+                        throw new SlskdUnavailableException($"Slskd at {Settings.BaseUrl} is not connected and logged in to the Soulseek server: {ex.Response.Content}");
                     }
-                    catch (HttpException ex) when (ex.Response.StatusCode == HttpStatusCode.TooManyRequests)
+                    catch (HttpException ex) when (ex.Response?.StatusCode == HttpStatusCode.TooManyRequests)
                     {
                         if (retryCount < Settings.MaxRetryAttempts)
                         {
@@ -240,13 +249,19 @@ namespace Tubifarry.Indexers.Soulseek
                         _logger.Error($"Slskd busy for '{searchText}' after {Settings.MaxRetryAttempts} retries. Check for manual searches or multiple instances.");
                         return null;
                     }
-                    catch (HttpException ex) when (ex.Response.StatusCode == HttpStatusCode.NotFound)
+                    catch (HttpException ex) when (ex.Response?.StatusCode == HttpStatusCode.NotFound)
                     {
                         _logger.Warn($"Search request failed for: {searchText}. Error: {ex.Message}");
                         return null;
                     }
+                    catch (Exception ex) when (SlskdHealth.IsTransportFailure(ex))
+                    {
+                        SlskdHealth.Invalidate(Settings.BaseUrl);
+                        throw new SlskdUnavailableException($"Slskd at {Settings.BaseUrl} is unreachable: {ex.Message}");
+                    }
                     catch (Exception ex)
                     {
+                        SlskdHealth.Invalidate(Settings.BaseUrl);
                         _logger.Error(ex, $"Error generating search request for: {searchText}");
                         return null;
                     }
@@ -266,14 +281,14 @@ namespace Tubifarry.Indexers.Soulseek
         private int GetEffectiveMinimumFileCount(int trackCount) =>
             trackCount > 0 ? Math.Min(Settings.MinimumResponseFileCount, trackCount) : Settings.MinimumResponseFileCount;
 
-        private SlskdSearchRequestBody CreateSearchData(string searchText, int trackCount) => new()
+        private SlskdSearchRequestBody CreateSearchData(string searchText, int trackCount, int? minimumResponseFileCount) => new()
         {
             Id = Guid.NewGuid().ToString(),
             FileLimit = Settings.FileLimit,
             FilterResponses = true,
             MaximumPeerQueueLength = Settings.MaximumPeerQueueLength,
-            MinimumPeerUploadSpeed = Settings.MinimumPeerUploadSpeed,
-            MinimumResponseFileCount = GetEffectiveMinimumFileCount(trackCount),
+            MinimumPeerUploadSpeed = (int)Math.Min((long)Settings.MinimumPeerUploadSpeed * 1024, int.MaxValue),
+            MinimumResponseFileCount = minimumResponseFileCount ?? GetEffectiveMinimumFileCount(trackCount),
             ResponseLimit = Settings.ResponseLimit,
             SearchText = searchText,
             SearchTimeout = (int)(Settings.TimeoutInSeconds * 1000),
@@ -346,32 +361,58 @@ namespace Tubifarry.Indexers.Soulseek
 
         private async Task WaitOnSearchCompletionAsync(string searchId, TimeSpan timeout)
         {
-            DateTime timeoutAt = DateTime.UtcNow + SearchStartupGrace + timeout;
+            DateTime startedAt = DateTime.UtcNow;
+            DateTime overallDeadline = startedAt + SearchStartupGrace + timeout + SearchDrainGrace + SearchQueueGrace;
+            DateTime? timeoutAt = null;
             DateTime? drainEndsAt = null;
-            string state = "InProgress";
+            string state = "Requested";
 
-            while (state == "InProgress")
+            while (true)
             {
                 DateTime now = DateTime.UtcNow;
 
-                if (drainEndsAt == null && now >= timeoutAt)
+                if (now >= overallDeadline)
+                {
+                    _logger.Debug($"Search {searchId} did not complete before the overall deadline (state: {state})");
+                    break;
+                }
+
+                if (timeoutAt != null && drainEndsAt == null && now >= timeoutAt)
                     drainEndsAt = now + SearchDrainGrace;
                 else if (drainEndsAt != null && now >= drainEndsAt)
+                {
+                    _logger.Debug($"Search {searchId} still {state} after the search timeout; reading the results collected so far");
                     break;
+                }
 
                 JsonNode? searchStatus = await GetSearchResultsAsync(searchId);
+                state = searchStatus?["state"]?.GetValue<string>() ?? state;
 
-                state = searchStatus?["state"]?.GetValue<string>() ?? "InProgress";
-                if (state != "InProgress")
+                if (IsSearchCompleted(state))
                     break;
 
-                int fileCount = searchStatus?["fileCount"]?.GetValue<int>() ?? 0;
-                double progress = Math.Clamp(fileCount / (double)Settings.FileLimit, 0.0, 1.0);
-                double delay = drainEndsAt != null ? 1.0 : CalculateQuadraticDelay(progress);
+                double delay;
+                if (IsSearchInProgress(state))
+                {
+                    timeoutAt ??= DateTime.UtcNow + SearchStartupGrace + timeout;
+                    int fileCount = searchStatus?["fileCount"]?.GetValue<int>() ?? 0;
+                    double progress = Math.Clamp(fileCount / (double)Settings.FileLimit, 0.0, 1.0);
+                    delay = drainEndsAt != null ? 1.0 : CalculateQuadraticDelay(progress);
+                }
+                else
+                {
+                    delay = 1.0;
+                }
 
                 await Task.Delay(TimeSpan.FromSeconds(delay));
             }
         }
+
+        private static bool IsSearchCompleted(string state) =>
+            state.Contains("Completed", StringComparison.OrdinalIgnoreCase);
+
+        private static bool IsSearchInProgress(string state) =>
+            state.Contains("InProgress", StringComparison.OrdinalIgnoreCase);
 
         private async Task<JsonNode?> GetSearchResultsAsync(string searchId)
         {
@@ -448,16 +489,16 @@ namespace Tubifarry.Indexers.Soulseek
                         {
                             SlskdDirectoryApiFile f = x.File;
                             string fileExtension = Path.GetExtension(f.Filename)?.TrimStart('.').ToLowerInvariant() ?? "";
-                            bool sameExtension = fileExtension == originalExtension;
+                            bool useSeed = fileExtension == originalExtension && f.BitRate == null && f.BitDepth == null && f.Length == null && f.SampleRate == null;
 
                             return new SlskdFileData(
                                 Filename: $"{x.Dir}\\{f.Filename}",
-                                BitRate: sameExtension ? originalTrack.BitRate : null,
-                                BitDepth: sameExtension ? originalTrack.BitDepth : null,
+                                BitRate: useSeed ? originalTrack.BitRate : f.BitRate,
+                                BitDepth: useSeed ? originalTrack.BitDepth : f.BitDepth,
                                 Size: f.Size,
-                                Length: sameExtension ? originalTrack.Length : null,
+                                Length: useSeed ? originalTrack.Length : f.Length,
                                 Extension: fileExtension,
-                                SampleRate: sameExtension ? originalTrack.SampleRate : null,
+                                SampleRate: useSeed ? originalTrack.SampleRate : f.SampleRate,
                                 Code: f.Code,
                                 IsLocked: false
                             );

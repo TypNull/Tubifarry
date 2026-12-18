@@ -27,7 +27,7 @@ public class SlskdGrabMatcher(Logger logger)
         SelectOwner(GetOwners(items, username), filename, batchId, ToUtc(requestedAt));
 
     public void MarkRemoved(SlskdDownloadItem item) =>
-        _removedGrabs[item.ID] = (ToNameSet(item.FileData.Select(f => f.Filename)), DateTime.UtcNow);
+        _removedGrabs[item.ID] = (ToNameSet(item.FileData.Select(f => f.Filename).Where(item.IsOwnedFile)), DateTime.UtcNow);
 
     public bool IsRemoved(string downloadId) => _removedGrabs.ContainsKey(downloadId);
 
@@ -35,6 +35,7 @@ public class SlskdGrabMatcher(Logger logger)
     {
         PruneExpired();
         List<(SlskdDownloadItem Item, HashSet<string> Names)> owners = GetOwners(items, username);
+        Dictionary<string, HashSet<string>> excluded = GetExcluded(items);
         List<(SlskdDownloadDirectory Directory, string Key, SlskdDownloadItem? Owner, DownloadHistory? Grab, List<SlskdDownloadFile> Files)> parts = [];
 
         foreach (SlskdDownloadDirectory dir in directories)
@@ -54,7 +55,7 @@ public class SlskdGrabMatcher(Logger logger)
             if (unowned.Count == 0)
                 continue;
 
-            foreach ((SlskdGrab? grab, List<SlskdDownloadFile> grabFiles) in MatchGrabs(username, unowned, history))
+            foreach ((SlskdGrab? grab, List<SlskdDownloadFile> grabFiles) in MatchGrabs(username, unowned, history, excluded))
                 parts.Add((dir, grab?.History.DownloadId ?? $"{dir.Directory}|{parts.Count}", null, grab?.History, grabFiles));
         }
 
@@ -70,9 +71,9 @@ public class SlskdGrabMatcher(Logger logger)
             .ToList();
     }
 
-    private List<(SlskdGrab? Grab, List<SlskdDownloadFile> Files)> MatchGrabs(string username, List<SlskdDownloadFile> files, SlskdGrabHistory history)
+    private List<(SlskdGrab? Grab, List<SlskdDownloadFile> Files)> MatchGrabs(string username, List<SlskdDownloadFile> files, SlskdGrabHistory history, Dictionary<string, HashSet<string>> excluded)
     {
-        string hash = SlskdDownloadItem.GetStableMD5Id(files.Select(f => f.Filename));
+        string hash = SlskdDownloadItem.GetUserScopedId(username, files.Select(f => f.Filename));
         if (_unmatchedHashes.TryGetValue(hash, out DateTime lastAttempt) && DateTime.UtcNow - lastAttempt < _unmatchedRetention)
             return [(null, files)];
 
@@ -84,23 +85,24 @@ public class SlskdGrabMatcher(Logger logger)
             .Concat(files.Where(f => f.BatchId == null).Select(f => new List<SlskdDownloadFile> { f }));
 
         List<(SlskdGrab? Grab, List<SlskdDownloadFile> Files)> found = units
-            .Select(unit => (Grab: FindGrab(grabs, unit), Files: unit))
+            .Select(unit => (Grab: FindGrab(grabs, unit, excluded), Files: unit))
             .ToList();
 
         if (found.Any(m => m.Grab == null))
         {
             List<SlskdGrab> older = history.OlderForUser(username);
-            found = found.Select(m => (m.Grab ?? FindOlderGrab(history, older, m.Files), m.Files)).ToList();
+            found = found.Select(m => (m.Grab ?? FindOlderGrab(history, older, m.Files, excluded), m.Files)).ToList();
         }
 
         List<(SlskdGrab? Grab, List<SlskdDownloadFile> Files)> matches = found
+            .SelectMany(m => Partition(m.Grab, m.Files, excluded))
             .GroupBy(m => m.Grab)
             .Select(group => (group.Key, group.SelectMany(m => m.Files).ToList()))
             .ToList();
 
         List<SlskdDownloadFile> unmatched = matches.Where(m => m.Grab == null).SelectMany(m => m.Files).ToList();
         if (unmatched.Count > 0)
-            _unmatchedHashes[SlskdDownloadItem.GetStableMD5Id(unmatched.Select(f => f.Filename))] = DateTime.UtcNow;
+            _unmatchedHashes[SlskdDownloadItem.GetUserScopedId(username, unmatched.Select(f => f.Filename))] = DateTime.UtcNow;
 
         foreach ((SlskdGrab? grab, List<SlskdDownloadFile> grabFiles) in matches.Where(m => m.Grab != null))
             _logger.Debug($"Matched {grabFiles.Count} slskd transfers from {username} to grab {grab!.History.DownloadId} ({grab.History.SourceTitle}, {grab.History.Date:u})");
@@ -108,14 +110,37 @@ public class SlskdGrabMatcher(Logger logger)
         return matches;
     }
 
-    private SlskdGrab? FindGrab(List<SlskdGrab> grabs, List<SlskdDownloadFile> unit)
+    private SlskdGrab? FindGrab(List<SlskdGrab> grabs, List<SlskdDownloadFile> unit, Dictionary<string, HashSet<string>> excluded) =>
+        PickNewest(
+            grabs.Where(g => !_removedGrabs.ContainsKey(g.History.DownloadId) &&
+                ContainsAll(g.Files, unit.Where(f => !IsExcluded(excluded, g, f.Filename)).Select(f => f.Filename).ToList())),
+            g => g.History.Date,
+            GetEarliestRequest(unit));
+
+    private static IEnumerable<(SlskdGrab? Grab, List<SlskdDownloadFile> Files)> Partition(SlskdGrab? grab, List<SlskdDownloadFile> files, Dictionary<string, HashSet<string>> excluded)
     {
-        List<string> names = unit.Select(f => f.Filename).ToList();
-        return PickNewest(grabs.Where(g => !_removedGrabs.ContainsKey(g.History.DownloadId) && ContainsAll(g.Files, names)), g => g.History.Date, GetEarliestRequest(unit));
+        if (grab == null)
+            return [(null, files)];
+
+        List<SlskdDownloadFile> rejected = files.Where(f => IsExcluded(excluded, grab, f.Filename)).ToList();
+        if (rejected.Count == 0)
+            return [(grab, files)];
+
+        return [(grab, files.Except(rejected).ToList()), (null, rejected)];
     }
 
-    private SlskdGrab? FindOlderGrab(SlskdGrabHistory history, List<SlskdGrab> older, List<SlskdDownloadFile> unit) =>
-        FindGrab(older, unit) is SlskdGrab grab ? history.Resolve(grab) : null;
+    private static bool IsExcluded(Dictionary<string, HashSet<string>> excluded, SlskdGrab grab, string filename) =>
+        grab.Excluded.Contains(filename) ||
+        (grab.History.DownloadId != null && excluded.TryGetValue(grab.History.DownloadId, out HashSet<string>? failed) && failed.Contains(filename));
+
+    private static Dictionary<string, HashSet<string>> GetExcluded(IEnumerable<SlskdDownloadItem> items) =>
+        items
+            .Where(i => !i.EnqueueFailures.IsEmpty)
+            .GroupBy(i => i.ID, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => ToNameSet(g.SelectMany(i => i.EnqueueFailures.Keys)), StringComparer.OrdinalIgnoreCase);
+
+    private SlskdGrab? FindOlderGrab(SlskdGrabHistory history, List<SlskdGrab> older, List<SlskdDownloadFile> unit, Dictionary<string, HashSet<string>> excluded) =>
+        FindGrab(older, unit, excluded) is SlskdGrab grab ? history.Resolve(grab) : null;
 
     private bool BelongsToRemovedGrab(SlskdDownloadFile file)
     {
@@ -135,12 +160,12 @@ public class SlskdGrabMatcher(Logger logger)
     private static List<(SlskdDownloadItem Item, HashSet<string> Names)> GetOwners(IEnumerable<SlskdDownloadItem> items, string username) =>
         items
             .Where(i => i.Username == null || username.Length == 0 || string.Equals(i.Username, username, StringComparison.OrdinalIgnoreCase))
-            .Select(i => (i, ToNameSet(i.FileData.Select(f => f.Filename))))
+            .Select(i => (i, ToNameSet(i.FileData.Select(f => f.Filename).Where(i.IsOwnedFile))))
             .ToList();
 
     private static SlskdDownloadItem? SelectOwner(List<(SlskdDownloadItem Item, HashSet<string> Names)> owners, string filename, string? batchId, DateTime requestedAt)
     {
-        if (batchId != null && owners.FirstOrDefault(o => string.Equals(o.Item.BatchId, batchId, StringComparison.OrdinalIgnoreCase)).Item is SlskdDownloadItem batchOwner)
+        if (batchId != null && owners.FirstOrDefault(o => o.Names.Contains(filename) && string.Equals(o.Item.BatchId, batchId, StringComparison.OrdinalIgnoreCase)).Item is SlskdDownloadItem batchOwner)
             return batchOwner;
 
         return PickNewest(owners.Where(o => o.Names.Contains(filename)).Select(o => o.Item), i => i.GrabbedAt, requestedAt);

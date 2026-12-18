@@ -16,7 +16,7 @@ namespace Tubifarry.Indexers.Soulseek
         private readonly ISentryHelper _sentry;
 
         // Fuzzy matching threshold constants
-        private const int FuzzyArtistPartialThreshold = 90;
+        private const int FuzzyArtistRatioThreshold = 90;
         private const int FuzzyArtistTokenSortThreshold = 85;
         private const int FuzzyAlbumPartialThreshold = 85;
         private const int FuzzyAlbumTokenSortThreshold = 80;
@@ -112,7 +112,7 @@ namespace Tubifarry.Indexers.Soulseek
             bool isVolumeSearch = !string.IsNullOrEmpty(searchData.Album) && VolumeRegex().Match(searchData.Album).Success;
 
             bool isAlbumMatch = isVolumeSearch ? CheckVolumeSeriesMatch(directory.Key, searchData.Album) : !string.IsNullOrEmpty(searchAlbumNorm) && (fuzzyAlbumPartial > FuzzyAlbumPartialThreshold || fuzzyAlbumTokenSort > FuzzyAlbumTokenSortThreshold);
-            bool isArtistMatch = IsFuzzyArtistMatch(dirNameNorm, searchArtistNorm);
+            bool isArtistMatch = IsArtistMatch(folderData.Artist, directory.Key, searchArtistNorm);
 
             if (!isArtistMatch && !isAlbumMatch && !string.IsNullOrEmpty(searchData.Artist) && !string.IsNullOrEmpty(searchData.Album))
             {
@@ -510,13 +510,45 @@ namespace Tubifarry.Indexers.Soulseek
             return match.Success ? match : null;
         }
 
-        private static bool IsFuzzyArtistMatch(string dirNameNorm, string searchArtistNorm)
+        private static bool IsArtistMatch(string? parsedArtist, string directoryPath, string searchArtistNorm)
         {
             if (string.IsNullOrEmpty(searchArtistNorm))
                 return false;
-            (int partial, int tokenSort) = GetCachedFuzzyScores(dirNameNorm, searchArtistNorm);
-            return partial > FuzzyArtistPartialThreshold || tokenSort > FuzzyArtistTokenSortThreshold;
+
+            if (!string.IsNullOrWhiteSpace(parsedArtist) && !parsedArtist.Equals("Unknown Artist", StringComparison.OrdinalIgnoreCase))
+            {
+                string parsedArtistNorm = NormalizeArtistComponent(parsedArtist);
+                if (!string.IsNullOrEmpty(parsedArtistNorm))
+                    return IsWholeArtistMatch(parsedArtistNorm, searchArtistNorm);
+            }
+
+            return IsArtistInPath(directoryPath, searchArtistNorm);
         }
+
+        private static bool IsWholeArtistMatch(string artistNorm, string searchArtistNorm)
+        {
+            if (artistNorm.StartsWith(searchArtistNorm + " - ", StringComparison.Ordinal))
+                return true;
+            return Fuzz.Ratio(artistNorm, searchArtistNorm) > FuzzyArtistRatioThreshold
+                || Fuzz.TokenSortRatio(artistNorm, searchArtistNorm) > FuzzyArtistTokenSortThreshold;
+        }
+
+        private static bool IsArtistInPath(string directoryPath, string searchArtistNorm)
+        {
+            string[] components = SplitPathIntoComponents(directoryPath);
+            for (int i = 0; i < components.Length; i++)
+            {
+                string componentNorm = NormalizeArtistComponent(components[i]);
+                if (componentNorm == searchArtistNorm)
+                    return true;
+                if (i == components.Length - 1 && componentNorm.StartsWith(searchArtistNorm + " ", StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
+        }
+
+        private static string NormalizeArtistComponent(string value) =>
+            NormalizeString(BracketedTagRegex().Replace(value, " "));
 
         private static bool IsFuzzyAlbumMatch(string dirNameNorm, string searchAlbumNorm, bool volumeMatch)
         {
@@ -854,6 +886,9 @@ namespace Tubifarry.Indexers.Soulseek
 
         [GeneratedRegex(@"^M{0,4}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})$", RegexOptions.ExplicitCapture | RegexOptions.Compiled)]
         private static partial Regex RomanNumeralRegex();
+
+        [GeneratedRegex(@"[\(\[][^\)\]]*[\)\]]", RegexOptions.Compiled)]
+        private static partial Regex BracketedTagRegex();
 
         [GeneratedRegex(@"\s+", RegexOptions.Compiled)]
         private static partial Regex ReduceWhitespaceRegex();

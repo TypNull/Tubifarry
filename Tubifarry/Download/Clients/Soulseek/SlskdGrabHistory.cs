@@ -7,10 +7,11 @@ using Tubifarry.Indexers.Soulseek;
 
 namespace Tubifarry.Download.Clients.Soulseek;
 
-public record SlskdGrab(DownloadHistory History, string? Username, HashSet<string> Files);
+public record SlskdGrab(DownloadHistory History, string? Username, HashSet<string> Files, HashSet<string> Excluded);
 
 public class SlskdGrabHistory(SlskdGrabRepository repository, int definitionId, ConcurrentDictionary<int, (List<SlskdGrab> Grabs, DateTime BuiltAt)> olderIndexes, Logger logger)
 {
+    public const string EnqueueFailuresKey = "slskdEnqueueFailures";
     private static readonly JsonSerializerOptions _jsonOptions = new() { PropertyNameCaseInsensitive = true };
     private static readonly TimeSpan _window = TimeSpan.FromDays(30);
     private const int MaxGrabs = 1000;
@@ -76,6 +77,25 @@ public class SlskdGrabHistory(SlskdGrabRepository repository, int definitionId, 
         return _olderGrabs;
     }
 
+    public static Dictionary<string, string> GetEnqueueFailures(DownloadHistory? history)
+    {
+        if (history?.Data == null || !history.Data.TryGetValue(EnqueueFailuresKey, out string? value) || string.IsNullOrEmpty(value))
+            return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            Dictionary<string, string>? failures = JsonSerializer.Deserialize<Dictionary<string, string>>(value);
+            return new Dictionary<string, string>(failures ?? [], StringComparer.OrdinalIgnoreCase);
+        }
+        catch (JsonException)
+        {
+            return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    public static string SerializeEnqueueFailures(IEnumerable<KeyValuePair<string, string>> failures) =>
+        JsonSerializer.Serialize(failures.ToDictionary(f => f.Key, f => f.Value));
+
     private static DownloadHistory Stub(DownloadHistory history) => new()
     {
         Id = history.Id,
@@ -129,7 +149,8 @@ public class SlskdGrabHistory(SlskdGrabRepository repository, int definitionId, 
             }
 
             string? username = string.IsNullOrEmpty(grab.Release.DownloadUrl) ? null : SlskdDownloadItem.GetUsername(grab.Release.DownloadUrl);
-            grabs.Add(new SlskdGrab(grab, username, SlskdGrabMatcher.ToNameSet(files.Select(f => f.Filename))));
+            Dictionary<string, string> failures = GetEnqueueFailures(grab);
+            grabs.Add(new SlskdGrab(grab, username, SlskdGrabMatcher.ToNameSet(files.Select(f => f.Filename).Where(f => f != null && !failures.ContainsKey(f))), SlskdGrabMatcher.ToNameSet(failures.Keys)));
         }
         return grabs;
     }

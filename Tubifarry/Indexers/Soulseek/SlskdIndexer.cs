@@ -1,5 +1,4 @@
 using FluentValidation.Results;
-using Newtonsoft.Json;
 using NLog;
 using NzbDrone.Common.Extensions;
 using NzbDrone.Common.Http;
@@ -11,6 +10,7 @@ using NzbDrone.Core.Parser;
 using NzbDrone.Core.Parser.Model;
 using NzbDrone.Core.Queue;
 using System.Net;
+using System.Text.Json;
 using Tubifarry.Core.Replacements;
 using Tubifarry.Core.Telemetry;
 using Tubifarry.Core.Utilities;
@@ -62,13 +62,14 @@ namespace Tubifarry.Indexers.Soulseek
                 if (response.StatusCode != HttpStatusCode.OK)
                     return new ValidationFailure("BaseUrl", $"Unable to connect to Slskd. Status: {response.StatusCode}");
 
-                dynamic? jsonResponse = JsonConvert.DeserializeObject<dynamic>(response.Content);
-                if (jsonResponse == null)
-                    return new ValidationFailure("BaseUrl", "Failed to parse Slskd response.");
+                using (JsonDocument doc = JsonDocument.Parse(response.Content))
+                {
+                    if (!doc.RootElement.TryGetProperty("server", out JsonElement server))
+                        return new ValidationFailure("BaseUrl", "Failed to parse Slskd response.");
 
-                string? serverState = jsonResponse?.server?.state?.ToString();
-                if (string.IsNullOrEmpty(serverState) || !serverState.Contains("Connected"))
-                    return new ValidationFailure("BaseUrl", $"Slskd server is not connected. State: {serverState}");
+                    if (!SlskdHealth.IsLoggedIn(server))
+                        return new ValidationFailure("BaseUrl", $"Slskd is not logged in to the Soulseek server. State: {SlskdHealth.GetState(server)}");
+                }
 
                 if (!string.IsNullOrWhiteSpace(Settings.IgnoreListPath))
                 {

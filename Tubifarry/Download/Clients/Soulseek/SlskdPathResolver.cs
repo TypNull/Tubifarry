@@ -6,7 +6,7 @@ namespace Tubifarry.Download.Clients.Soulseek;
 public static partial class SlskdPathResolver
 {
     public static string? ResolveSubdirectory(
-        SlskdDestinationConfig config, string username, string remoteFilename, string? batchId = null, string? externalId = null)
+        SlskdDestinationConfig config, string username, string remoteFilename, string? batchId = null)
     {
         if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(remoteFilename))
             return null;
@@ -25,7 +25,7 @@ public static partial class SlskdPathResolver
             ["SOURCE_PATH"] = sourcePath,
             ["SOURCE_DIRECTORY"] = sourceDirectory,
             ["BATCH_ID"] = batchId ?? "unknown_batch_id",
-            ["BATCH_EXTERNAL_ID"] = externalId ?? "unknown_batch_external_id",
+            ["BATCH_EXTERNAL_ID"] = "unknown_batch_external_id",
             ["SEARCH_ID"] = "unknown_search_id",
             ["SEARCH_TEXT"] = "unknown_search_text",
         };

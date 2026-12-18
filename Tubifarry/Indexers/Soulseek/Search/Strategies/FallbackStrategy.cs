@@ -95,6 +95,7 @@ public sealed class TrackFallbackStrategy : SearchStrategyBase
     public override string Name => "Track Fallback";
     public override SearchTier Tier => SearchTier.Fallback;
     public override int Priority => 30;
+    public override int? MinimumResponseFileCount => 1;
 
     public override bool IsEnabled(SlskdSettings settings) => settings.UseTrackFallback;
 
