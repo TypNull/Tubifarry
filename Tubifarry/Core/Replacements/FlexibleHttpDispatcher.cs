@@ -12,6 +12,19 @@ namespace Tubifarry.Core.Replacements
     public class FlexibleHttpDispatcher : ManagedHttpDispatcher, IHttpDispatcher
     {
         public const string UA_PARAM = "x-user-agent";
+        public const string EXTENSION_PARAM = "x-ext";
+
+        public static string WithUserAgent(string? url, string? userAgent)
+        {
+            if (string.IsNullOrEmpty(url) || string.IsNullOrWhiteSpace(userAgent))
+                return url ?? string.Empty;
+
+            string extension = Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) ? Path.GetExtension(uri.AbsolutePath) : string.Empty;
+            if (string.IsNullOrEmpty(extension))
+                extension = ".jpg";
+
+            return $"{url}{(url.Contains('?') ? '&' : '?')}{UA_PARAM}={Uri.EscapeDataString(userAgent)}&{EXTENSION_PARAM}={extension}";
+        }
 
         public FlexibleHttpDispatcher(IHttpProxySettingsProvider proxySettingsProvider,
             IUserAgentValidator userAgentValidator,
@@ -60,7 +73,7 @@ namespace Tubifarry.Core.Replacements
             {
                 string userAgent = Uri.UnescapeDataString(uaPart.Split('=')[1]);
                 request.Headers.Set("User-Agent", userAgent);
-                request.Url = request.Url.SetQuery(string.Join("&", parts.Where(p => p != uaPart)));
+                request.Url = request.Url.SetQuery(string.Join("&", parts.Where(p => p != uaPart && !p.StartsWith($"{EXTENSION_PARAM}="))));
             }
         }
 

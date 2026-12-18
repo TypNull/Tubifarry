@@ -237,6 +237,8 @@ namespace Tubifarry.Metadata.Proxy.MetadataProvider.Mixed
 
             AddAlbumsFromUnusedProxies(mergedArtist, proxyAlbumMap, usedProxies);
             MergeAdditionalArtists(mergedArtist, validArtists);
+            if (mergedArtist.Albums?.Value != null)
+                mergedArtist.Albums = mergedArtist.Albums.Value.Select(album => album.Id == 0 ? album : ToRemoteAlbum(album)).ToList();
 
             _logger.Info($"Final merged artist: {mergedArtist.Name} with {mergedArtist.Albums?.Value?.Count ?? 0} albums.");
             return mergedArtist;
@@ -418,9 +420,16 @@ namespace Tubifarry.Metadata.Proxy.MetadataProvider.Mixed
         private static Artist AddOldAlbums(Artist artist, List<Album> oldAlbums)
         {
             EnsureAlbumsCollection(artist);
-            IEnumerable<Album> uniqueOldAlbums = oldAlbums.Where(album => !ContainsAlbum(artist.Albums!.Value, album));
+            IEnumerable<Album> uniqueOldAlbums = oldAlbums.Where(album => !ContainsAlbum(artist.Albums!.Value, album)).Select(ToRemoteAlbum);
             artist.Albums = artist.Albums.Value.Union(uniqueOldAlbums).ToList();
             return artist;
+        }
+
+        private static Album ToRemoteAlbum(Album album)
+        {
+            Album remote = new();
+            remote.UseMetadataFrom(album);
+            return remote;
         }
 
         #endregion Utility Methods

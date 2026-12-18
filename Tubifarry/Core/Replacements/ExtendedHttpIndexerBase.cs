@@ -256,7 +256,7 @@ namespace Tubifarry.Core.Replacements
 
                 case IndexerException indexerEx:
                     _indexerStatusService.RecordFailure(Definition.Id);
-                    _logger.Warn(indexerEx, "{0}", url);
+                    _logger.Warn(indexerEx, "{0} {1}", this, string.IsNullOrEmpty(url) ? indexerEx.Message : $"{url} {indexerEx.Message}");
                     break;
 
                 case TaskCanceledException taskCancelledEx:
