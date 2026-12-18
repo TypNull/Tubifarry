@@ -155,13 +155,13 @@ namespace Tubifarry.Indexers.YouTube
                     try
                     {
                         StreamingData streamingData = await _youTubeClient.GetStreamingDataAsync(firstTrack.Id);
-                        AudioStreamInfo? highestQualityStream = streamingData.StreamInfo
-                            .OfType<AudioStreamInfo>()
-                            .OrderByDescending(info => info.Bitrate)
-                            .FirstOrDefault();
+                        AudioStreamInfo? bestStream = YouTubeStreamSelector.Select(streamingData.StreamInfo.OfType<AudioStreamInfo>());
 
-                        if (highestQualityStream != null)
-                            albumData.Bitrate = AudioFormatHelper.RoundToStandardBitrate(highestQualityStream.Bitrate / 1000);
+                        if (bestStream != null)
+                        {
+                            albumData.Bitrate = AudioFormatHelper.RoundToStandardBitrate((int)Math.Round(YouTubeStreamSelector.AverageKbps(bestStream)));
+                            albumData.Codec = YouTubeStreamSelector.IsOpus(bestStream) ? AudioFormat.Opus : AudioFormat.AAC;
+                        }
                         else
                             albumData.Bitrate = DEFAULT_BITRATE;
                     }

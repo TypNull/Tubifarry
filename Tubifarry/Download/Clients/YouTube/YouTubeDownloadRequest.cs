@@ -8,7 +8,6 @@ using NzbDrone.Core.Parser.Model;
 using Requests;
 using Requests.Options;
 using Tubifarry.Core.FFmpeg;
-using Tubifarry.Core.Utilities;
 using Tubifarry.Download.Base;
 using YouTubeMusicAPI.Models;
 using YouTubeMusicAPI.Models.Info;
@@ -82,15 +81,15 @@ namespace Tubifarry.Download.Clients.YouTube
                     await TryUpdateVideoBoundTokensAsync(trackInfo.Id, token);
 
                     StreamingData streamingData = await Options.YouTubeMusicClient.GetStreamingDataAsync(trackInfo.Id, token).ConfigureAwait(false);
-                    AudioStreamInfo? highestAudioStreamInfo = streamingData.StreamInfo.OfType<AudioStreamInfo>().OrderByDescending(info => info.Bitrate).FirstOrDefault();
+                    AudioStreamInfo? audioStreamInfo = YouTubeStreamSelector.Select(streamingData.StreamInfo.OfType<AudioStreamInfo>(), Options.PreferredFormat);
 
-                    if (highestAudioStreamInfo == null)
+                    if (audioStreamInfo == null)
                     {
                         LogAndAppendMessage($"Skipping track '{trackInfo.Name}' in album '{ReleaseInfo.Album}' because no audio stream was found.", LogLevel.Debug);
                         continue;
                     }
 
-                    AddTrackDownloadRequest(albumInfo, trackInfo, highestAudioStreamInfo, token);
+                    AddTrackDownloadRequest(albumInfo, trackInfo, audioStreamInfo, token);
                 }
                 catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Forbidden)
                 {
@@ -110,7 +109,7 @@ namespace Tubifarry.Download.Clients.YouTube
         {
             _albumData.Title = albumInfo.Name;
 
-            string fileName = BuildTrackFilename(CreateTrackFromYouTubeData(trackInfo, albumInfo), _albumData, ".m4a");
+            string fileName = BuildTrackFilename(CreateTrackFromYouTubeData(trackInfo, albumInfo), _albumData, YouTubeStreamSelector.GetExtension(audioStreamInfo));
             LoadRequest downloadRequest = new(audioStreamInfo.Url, new LoadRequestOptions()
             {
                 CancellationToken = token,
@@ -170,22 +169,21 @@ namespace Tubifarry.Download.Clients.YouTube
             string trackPath = request.Destination;
             await Task.Delay(100, token);
 
-            if (!File.Exists(trackPath))
-                return false;
-
             try
             {
                 if (Options.AudioProcessing == null)
                     return false;
 
+                if (!File.Exists(trackPath))
+                    return false;
+
                 AudioFileContext audioFile = new(trackPath) { AlbumCover = _albumCover, UseID3v2_3 = Options.UseID3v2_3 };
 
-                AudioFormat format = AudioFormatHelper.ConvertOptionToAudioFormat(Options.ReEncodeOptions);
-
-                if (Options.ReEncodeOptions == ReEncodeOptions.OnlyExtract)
-                    await Options.AudioProcessing.ExtractAudioFromVideoAsync(audioFile);
-                else if (format != AudioFormat.Unknown)
-                    await Options.AudioProcessing.ConvertToFormatAsync(audioFile, format);
+                if (Path.GetExtension(trackPath).Equals(".webm", StringComparison.OrdinalIgnoreCase) && !await Options.AudioProcessing.ExtractAudioFromVideoAsync(audioFile))
+                {
+                    LogAndAppendMessage($"Could not extract the Opus audio from {Path.GetFileName(trackPath)}. FFmpeg is required for Opus streams.", LogLevel.Error);
+                    return false;
+                }
 
                 if (Options.UseSponsorBlock && !string.IsNullOrWhiteSpace(trackInfo.Id))
                     await new SponsorBlock(audioFile.FilePath, trackInfo.Id, Options.SponsorBlockApiEndpoint).LookupAndTrimAsync(token);

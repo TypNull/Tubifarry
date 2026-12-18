@@ -72,11 +72,9 @@ namespace Tubifarry.Download.Clients.YouTube
 
         public ValidationFailure TestFFmpeg()
         {
-            if (Settings.ReEncode != (int)ReEncodeOptions.Disabled || Settings.UseSponsorBlock)
-            {
-                if (!_ffmpegInstallation.IsInstalled())
-                    return new ValidationFailure("ReEncode", "FFmpeg is not available. Set up and test the 'FFmpeg' provider in the Metadata settings to download it, or disable re-encoding and SponsorBlock.");
-            }
+            bool opusPossible = Settings.PreferredFormat != (int)PreferredStreamFormat.AAC;
+            if ((opusPossible || Settings.UseSponsorBlock) && !_ffmpegInstallation.IsInstalled())
+                return new ValidationFailure(opusPossible ? "PreferredFormat" : "UseSponsorBlock", "FFmpeg is not available. Set up and test the 'FFmpeg' provider in the Metadata settings to download it. Without FFmpeg only AAC can be downloaded and SponsorBlock must be disabled.");
 
             return null!;
         }

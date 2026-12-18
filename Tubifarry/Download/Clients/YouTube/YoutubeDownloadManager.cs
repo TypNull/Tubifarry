@@ -52,7 +52,7 @@ namespace Tubifarry.Download.Clients.YouTube
                 MaxDownloadSpeed = provider.Settings.MaxDownloadSpeed * 1024,
                 NamingConfig = namingConfig,
                 UseID3v2_3 = provider.Settings.UseID3v2_3,
-                ReEncodeOptions = (ReEncodeOptions)provider.Settings.ReEncode,
+                PreferredFormat = (PreferredStreamFormat)provider.Settings.PreferredFormat,
                 ClientInfo = DownloadClientItemClientInfo.FromDownloadClient(provider, false),
                 UseSponsorBlock = provider.Settings.UseSponsorBlock,
                 SponsorBlockApiEndpoint = provider.Settings.SponsorBlockApiEndpoint,

@@ -13,10 +13,7 @@ namespace Tubifarry.Download.Clients.YouTube
         /// </summary>
         public YouTubeMusicClient? YouTubeMusicClient { get; set; }
 
-        /// <summary>
-        /// Re-encoding options for audio format conversion
-        /// </summary>
-        public ReEncodeOptions ReEncodeOptions { get; set; }
+        public PreferredStreamFormat PreferredFormat { get; set; }
 
         /// <summary>
         /// Whether to use ID3v2.3 tags instead of ID3v2.4
@@ -53,7 +50,7 @@ namespace Tubifarry.Download.Clients.YouTube
         protected YouTubeDownloadOptions(YouTubeDownloadOptions options) : base(options)
         {
             YouTubeMusicClient = options.YouTubeMusicClient;
-            ReEncodeOptions = options.ReEncodeOptions;
+            PreferredFormat = options.PreferredFormat;
             UseID3v2_3 = options.UseID3v2_3;
             RandomDelayMin = options.RandomDelayMin;
             RandomDelayMax = options.RandomDelayMax;

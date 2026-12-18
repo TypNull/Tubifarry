@@ -75,8 +75,21 @@ namespace Tubifarry.Download.Clients.YouTube
         [FieldDefinition(2, Label = "Use ID3v2.3 Tags", HelpText = "Enable this option to use ID3v2.3 tags for better compatibility with older media players like Windows Media Player.", Type = FieldType.Checkbox, Advanced = true)]
         public bool UseID3v2_3 { get; set; }
 
-        [FieldDefinition(3, Label = "ReEncode", Type = FieldType.Select, SelectOptions = typeof(ReEncodeOptions), HelpText = "Specify whether to re-encode audio files and how to handle FFmpeg. Often required", Advanced = true)]
-        public int ReEncode { get; set; } = (int)ReEncodeOptions.OnlyExtract;
+        [FieldDefinition(3, Label = "Preferred Format", Type = FieldType.Select, SelectOptions = typeof(PreferredStreamFormat), HelpText = "Which YouTube audio stream to download. The stream is kept without re-encoding: Opus is saved as .opus (requires FFmpeg), AAC as .m4a. Use Codec Tinker to convert to another format.")]
+        public int PreferredFormat
+        {
+            get => _preferredFormat ?? ReEncode switch
+            {
+                (int)ReEncodeOptions.AAC => (int)PreferredStreamFormat.AAC,
+                (int)ReEncodeOptions.Opus => (int)PreferredStreamFormat.Opus,
+                _ => (int)PreferredStreamFormat.HighestQuality
+            };
+            set => _preferredFormat = value;
+        }
+
+        private int? _preferredFormat;
+
+        public int? ReEncode { get; set; }
 
         [FieldDefinition(5, Label = "File Chunk Count", Type = FieldType.Number, HelpText = "Number of chunks to split the download into. Each chunk is its own download. Note: Non-chunked downloads from YouTube are typically much slower.", Advanced = true)]
         public int Chunks { get; set; } = 2;
@@ -93,13 +106,25 @@ namespace Tubifarry.Download.Clients.YouTube
         [FieldDefinition(9, Label = "Trusted Session Generator URL", Type = FieldType.Textbox, Placeholder = "http://localhost:8080", HelpText = "URL to the YouTube Trusted Session Generator service. When provided, PoToken and Visitor Data will be fetched automatically.", Advanced = true)]
         public string TrustedSessionGeneratorUrl { get; set; } = string.Empty;
 
-        [FieldDefinition(10, Label = "Use SponsorBlock", Type = FieldType.Checkbox, HelpText = "Enable SponsorBlock integration to automatically remove non-music segments (intros, outros, talking) from downloaded tracks.")]
+        [FieldDefinition(10, Label = "Use SponsorBlock", Type = FieldType.Checkbox, HelpText = "Enable SponsorBlock integration to automatically remove non-music segments (intros, outros, talking) from downloaded tracks. Requires FFmpeg.")]
         public bool UseSponsorBlock { get; set; }
 
         [FieldDefinition(11, Label = "SponsorBlock API Endpoint", Type = FieldType.Textbox, Placeholder = "https://sponsor.ajay.app", HelpText = "SponsorBlock API endpoint URL. Change only if using a custom SponsorBlock instance.", Advanced = true)]
         public string SponsorBlockApiEndpoint { get; set; } = "https://sponsor.ajay.app";
 
         public NzbDroneValidationResult Validate() => new(Validator.Validate(this));
+    }
+
+    public enum PreferredStreamFormat
+    {
+        [FieldOption(Label = "Highest Quality", Hint = "Best sounding stream, judged by codec and bitrate.")]
+        HighestQuality,
+
+        [FieldOption(Label = "Opus", Hint = "Prefer Opus streams.")]
+        Opus,
+
+        [FieldOption(Label = "AAC", Hint = "Prefer AAC streams.")]
+        AAC
     }
 
     public enum ReEncodeOptions
