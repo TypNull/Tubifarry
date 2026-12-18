@@ -26,14 +26,14 @@
 	<ItemGroup>
 		<PackageReference Include="FuzzySharp" Version="2.0.2" />
 		<PackageReference Include="Sentry" Version="6.9.0" />
-		<PackageReference Include="ILRepack.Lib.MSBuild.Task" Version="2.0.46">
+		<PackageReference Include="ILRepack.Lib.MSBuild.Task" Version="2.0.48">
 			<PrivateAssets>all</PrivateAssets>
 			<IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
 		</PackageReference>
 		<PackageReference Include="Shard.DownloadAssistant" Version="1.1.2" />
 		<PackageReference Include="FFMpegCore" Version="5.0.2" />
-		<PackageReference Include="SharpCompress" Version="0.50.4" />
-		<PackageReference Include="YamlDotNet" Version="18.1.0" />
+		<PackageReference Include="SharpCompress" Version="0.50.12" />
+		<PackageReference Include="YamlDotNet" Version="18.1.1" />
 		<PackageReference Include="YouTubeMusicAPI" Version="3.1.0" />
 		<PackageReference Include="YouTubeSessionGenerator" Version="1.0.3" />
 	</ItemGroup>
