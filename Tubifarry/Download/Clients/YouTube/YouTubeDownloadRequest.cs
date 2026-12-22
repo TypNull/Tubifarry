@@ -7,6 +7,7 @@ using NzbDrone.Core.Music;
 using NzbDrone.Core.Parser.Model;
 using Requests;
 using Requests.Options;
+using System.Reflection;
 using Tubifarry.Core.FFmpeg;
 using Tubifarry.Download.Base;
 using YouTubeMusicAPI.Models;
@@ -89,6 +90,7 @@ namespace Tubifarry.Download.Clients.YouTube
                         continue;
                     }
 
+                    audioStreamInfo = await EnsureDownloadableStreamAsync(trackInfo, audioStreamInfo, token).ConfigureAwait(false);
                     AddTrackDownloadRequest(albumInfo, trackInfo, audioStreamInfo, token);
                 }
                 catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Forbidden)
@@ -176,10 +178,16 @@ namespace Tubifarry.Download.Clients.YouTube
             try
             {
                 if (Options.AudioProcessing == null)
+                {
+                    LogAndAppendMessage($"Post-processing for track '{trackInfo.Name}' could not run because audio processing is not available.", LogLevel.Warn);
                     return false;
+                }
 
                 if (!File.Exists(trackPath))
+                {
+                    LogAndAppendMessage($"Downloaded file for track '{trackInfo.Name}' was not found: {Path.GetFileName(trackPath)}", LogLevel.Warn);
                     return false;
+                }
 
                 AudioFileContext audioFile = new(trackPath) { AlbumCover = _albumCover, UseID3v2_3 = Options.UseID3v2_3 };
 
@@ -296,20 +304,135 @@ namespace Tubifarry.Download.Clients.YouTube
             }
         }
 
+        private static string GetUserAgent(string streamClient) => streamClient switch
+        {
+            "VISIONOS" => VisionOsUserAgent,
+            "TVHTML5" => TvUserAgent,
+            _ => WebRemixUserAgent
+        };
+
         private static void ApplyStreamClientHeaders(LoadRequestOptions options, string streamClient)
         {
-            options.UserAgent = streamClient switch
-            {
-                "VISIONOS" => VisionOsUserAgent,
-                "TVHTML5" => TvUserAgent,
-                _ => WebRemixUserAgent
-            };
+            options.UserAgent = GetUserAgent(streamClient);
             options.Headers.Add("Accept", "*/*");
             options.Headers.Add("Accept-Language", "en-US,en;q=0.9");
             if (streamClient is not "VISIONOS" and not "TVHTML5")
             {
                 options.Headers.Add("Origin", "https://music.youtube.com");
                 options.Headers.Add("Referer", "https://music.youtube.com/");
+            }
+        }
+
+        // In testing, every stream from the TV client downloaded, while WEB_REMIX streams that passed YouTubeMusicAPI's own
+        // probe (a one-byte range on the largest stream) still answered 403 when this downloader fetched them. So before
+        // queuing a non-TV stream, check the selected audio stream the way the downloader requests it (a plain GET of the
+        // start, and a Range header from the middle). If YouTube refuses it, use the TV client's stream for that track.
+        // A failed LoadRequest disposes its chained post-processing request, so retrying after a failure is not safe here.
+        private static readonly HttpClient StreamProbeClient = new() { Timeout = TimeSpan.FromSeconds(20) };
+
+        private async Task<AudioStreamInfo> EnsureDownloadableStreamAsync(AlbumSong trackInfo, AudioStreamInfo audioStreamInfo, CancellationToken token)
+        {
+            string streamClient = GetStreamClient(audioStreamInfo.Url);
+            if (streamClient == "TVHTML5" || string.IsNullOrEmpty(trackInfo.Id))
+                return audioStreamInfo;
+
+            int? refusedStatus = await ProbeStreamAsync(audioStreamInfo, streamClient, token).ConfigureAwait(false);
+            if (refusedStatus == null)
+                return audioStreamInfo;
+
+            _logger?.Debug($"YouTube refused the {streamClient} stream for track '{trackInfo.Name}' (HTTP {refusedStatus}). Trying the TV client.");
+            AudioStreamInfo? tvStream = await TryGetTvStreamAsync(trackInfo.Id, token).ConfigureAwait(false);
+            if (tvStream == null)
+            {
+                _logger?.Warn($"Could not get a TV client stream for track '{trackInfo.Name}'. Keeping the {streamClient} stream.");
+                return audioStreamInfo;
+            }
+
+            return tvStream;
+        }
+
+        private async Task<int?> ProbeStreamAsync(AudioStreamInfo audioStreamInfo, string streamClient, CancellationToken token)
+        {
+            try
+            {
+                using (HttpRequestMessage startRequest = CreateProbeRequest(audioStreamInfo.Url, streamClient, null))
+                using (HttpResponseMessage startResponse = await StreamProbeClient.SendAsync(startRequest, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false))
+                {
+                    if (!startResponse.IsSuccessStatusCode)
+                        return (int)startResponse.StatusCode;
+                }
+
+                long middle = audioStreamInfo.ContentLenght / 2;
+                if (middle > 0)
+                {
+                    using HttpRequestMessage middleRequest = CreateProbeRequest(audioStreamInfo.Url, streamClient, middle);
+                    using HttpResponseMessage middleResponse = await StreamProbeClient.SendAsync(middleRequest, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+                    if (!middleResponse.IsSuccessStatusCode)
+                        return (int)middleResponse.StatusCode;
+                }
+
+                return null;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger?.Trace(ex, "Could not check the stream before downloading. Using it as is.");
+                return null;
+            }
+        }
+
+        private static HttpRequestMessage CreateProbeRequest(string url, string streamClient, long? rangeStart)
+        {
+            HttpRequestMessage request = new(HttpMethod.Get, url);
+            request.Headers.TryAddWithoutValidation("User-Agent", GetUserAgent(streamClient));
+            request.Headers.TryAddWithoutValidation("Accept", "*/*");
+            request.Headers.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
+            if (streamClient is not "VISIONOS" and not "TVHTML5")
+            {
+                request.Headers.TryAddWithoutValidation("Origin", "https://music.youtube.com");
+                request.Headers.TryAddWithoutValidation("Referer", "https://music.youtube.com/");
+            }
+            if (rangeStart.HasValue)
+                request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(rangeStart.Value, rangeStart.Value + 1023);
+            return request;
+        }
+
+        // YouTubeMusicAPI 3.1.1 only uses its TV client when its own probe fails, and that method is private.
+        // If a future version renames it, this returns null and the original stream is kept.
+        private async Task<AudioStreamInfo?> TryGetTvStreamAsync(string videoId, CancellationToken token)
+        {
+            MethodInfo? tvMethod = Options.YouTubeMusicClient!.GetType().GetMethod(
+                "GetTvStreamingDataAsync",
+                BindingFlags.NonPublic | BindingFlags.Instance,
+                null,
+                new[] { typeof(string), typeof(CancellationToken) },
+                null);
+
+            if (tvMethod == null)
+            {
+                _logger?.Warn("The TV client fallback is not available in this version of YouTubeMusicAPI.");
+                return null;
+            }
+
+            try
+            {
+                if (tvMethod.Invoke(Options.YouTubeMusicClient, new object?[] { videoId, token }) is not Task<StreamingData> tvTask)
+                    return null;
+
+                StreamingData tvData = await tvTask.ConfigureAwait(false);
+                return YouTubeStreamSelector.Select(tvData.StreamInfo.OfType<AudioStreamInfo>(), Options.PreferredFormat);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger?.Warn(ex, $"Getting the TV client stream for {videoId} failed.");
+                return null;
             }
         }
 
