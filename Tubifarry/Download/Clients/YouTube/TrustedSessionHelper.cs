@@ -186,8 +186,12 @@ namespace Tubifarry.Download.Clients.YouTube
         {
             SessionTokens videoBoundTokens = await GetVideoBoundTokensAsync(videoId, serviceUrl, token);
 
-            client.PoToken = videoBoundTokens.PoToken;
-            client.VisitorData = videoBoundTokens.VisitorData;
+            if (!string.IsNullOrEmpty(videoBoundTokens.PoToken))
+                client.PoToken = videoBoundTokens.PoToken;
+
+            // For video-bound bgutil tokens this field holds the content binding (the video ID), not visitor data.
+            if (!string.IsNullOrEmpty(videoBoundTokens.VisitorData) && videoBoundTokens.VisitorData != videoId)
+                client.VisitorData = videoBoundTokens.VisitorData;
 
             _logger.Trace($"Updated client with video-bound tokens for {videoId}");
         }

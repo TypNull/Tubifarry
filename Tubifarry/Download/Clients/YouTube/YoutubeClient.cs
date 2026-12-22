@@ -42,9 +42,10 @@ namespace Tubifarry.Download.Clients.YouTube
 
         public override void RemoveItem(DownloadClientItem item, bool deleteData)
         {
+            // Stop the download first, so running tracks can't write new files after the folder is deleted.
+            _dlManager.RemoveItem(item);
             if (deleteData)
                 DeleteItemData(item);
-            _dlManager.RemoveItem(item);
         }
 
         public override DownloadClientInfo GetStatus() => new()
