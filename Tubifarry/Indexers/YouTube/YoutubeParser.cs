@@ -151,10 +151,11 @@ namespace Tubifarry.Indexers.YouTube
 
                 // No per-album stream lookup here. With YouTubeMusicAPI 3.1.x the streams usually come from the TV fallback
                 // client, which waits out a pre-roll ad (~6-7 s) before returning, so looking up one track per search result
-                // made YouTube searches take minutes. YouTube Music audio is effectively always Opus (itag 251, ~130-160 kbps),
-                // which Lidarr grades as OGG Vorbis Q5, so report that instead of measuring it.
+                // made YouTube searches take minutes. Label the release with the format the download client is set to fetch:
+                // YouTube Music serves Opus (itag 251, ~130-160 kbps, titled [Opus Q5]) and AAC (itag 140, ~128 kbps), and
+                // "Highest Quality" picks the Opus stream (see YouTubeStreamSelector).
                 albumData.Bitrate = DEFAULT_BITRATE;
-                albumData.Codec = AudioFormat.Opus;
+                albumData.Codec = _youTubeIndexer.GetPreferredFormat() == PreferredStreamFormat.AAC ? AudioFormat.AAC : AudioFormat.Opus;
             }
             catch (Exception ex)
             {
