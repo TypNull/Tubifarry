@@ -2,6 +2,7 @@ using FluentValidation.Results;
 using NLog;
 using NzbDrone.Common.Http;
 using NzbDrone.Core.Configuration;
+using NzbDrone.Core.Download;
 using NzbDrone.Core.Indexers;
 using NzbDrone.Core.Parser;
 using NzbDrone.Core.ThingiProvider;
@@ -27,6 +28,7 @@ namespace Tubifarry.Indexers.YouTube
 
         private readonly YouTubeRequestGenerator _requestGenerator;
         private readonly YouTubeParser _parser;
+        private readonly Lazy<IDownloadClientFactory> _downloadClientFactory;
 
         public override ProviderMessage Message => new(
             "YouTube frequently blocks downloads to prevent unauthorized access. To confirm you're not a bot, you may need to provide additional verification. " +
@@ -41,9 +43,11 @@ namespace Tubifarry.Indexers.YouTube
             IConfigService configService,
             IParsingService parsingService,
             ISentryHelper sentry,
+            Lazy<IDownloadClientFactory> downloadClientFactory,
             Logger logger)
             : base(httpClient, indexerStatusService, configService, parsingService, sentry, logger)
         {
+            _downloadClientFactory = downloadClientFactory;
             _parser = new(this);
             _requestGenerator = new(this);
         }
@@ -60,6 +64,26 @@ namespace Tubifarry.Indexers.YouTube
             catch (Exception ex)
             {
                 failures.Add(new ValidationFailure("TrustedSessionGeneratorUrl", $"Failed to valiate session generator service: {ex.Message}"));
+            }
+        }
+
+        /// <summary>
+        /// The "Preferred Format" of the enabled YouTube download client, so search results are labelled with the format
+        /// that will actually be downloaded. Falls back to Highest Quality if no YouTube download client is set up.
+        /// </summary>
+        internal PreferredStreamFormat GetPreferredFormat()
+        {
+            try
+            {
+                return _downloadClientFactory.Value.All()
+                    .Where(definition => definition.Enable && definition.Settings is YoutubeProviderSettings)
+                    .Select(definition => (PreferredStreamFormat)((YoutubeProviderSettings)definition.Settings).PreferredFormat)
+                    .FirstOrDefault(PreferredStreamFormat.HighestQuality);
+            }
+            catch (Exception ex)
+            {
+                _logger.Debug(ex, "Could not read the YouTube download client's preferred format");
+                return PreferredStreamFormat.HighestQuality;
             }
         }
 
