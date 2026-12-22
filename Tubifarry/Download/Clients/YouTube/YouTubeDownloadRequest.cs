@@ -110,7 +110,9 @@ namespace Tubifarry.Download.Clients.YouTube
             _albumData.Title = albumInfo.Name;
 
             string fileName = BuildTrackFilename(CreateTrackFromYouTubeData(trackInfo, albumInfo), _albumData, YouTubeStreamSelector.GetExtension(audioStreamInfo));
-            LoadRequest downloadRequest = new(audioStreamInfo.Url, new LoadRequestOptions()
+            string streamClient = GetStreamClient(audioStreamInfo.Url);
+            _logger?.Trace($"Stream for track '{trackInfo.Name}': client {streamClient}, itag {audioStreamInfo.Itag}");
+            LoadRequestOptions loadOptions = new()
             {
                 CancellationToken = token,
                 CreateSpeedReporter = true,
@@ -127,12 +129,14 @@ namespace Tubifarry.Download.Clients.YouTube
                 RequestFailed = (request, response) =>
                 {
                     string reason = string.Join("; ", request?.Exception?.Flatten().InnerExceptions.Select(e => e.Message).Distinct() ?? []);
-                    LogAndAppendMessage($"Downloading track '{trackInfo.Name}' in album '{albumInfo.Name}' failed{(response != null ? $" with HTTP {(int)response.StatusCode}" : "")}: {(reason.Length > 0 ? reason : "unknown error")}", LogLevel.Warn);
+                    LogAndAppendMessage($"Downloading track '{trackInfo.Name}' in album '{albumInfo.Name}' failed{(response != null ? $" with HTTP {(int)response.StatusCode}" : "")} [client {streamClient}, itag {audioStreamInfo.Itag}]: {(reason.Length > 0 ? reason : "unknown error")}", LogLevel.Warn);
                     _logger?.Debug(request?.Exception, $"Download of track '{trackInfo.Name}' failed");
                 },
                 WriteMode = WriteMode.AppendOrTruncate,
                 AutoStart = true
-            });
+            };
+            ApplyStreamClientHeaders(loadOptions, streamClient);
+            LoadRequest downloadRequest = new(audioStreamInfo.Url, loadOptions);
 
             // Add post-processing
             OwnRequest postProcessRequest = new((t) => PostProcessTrackAsync(albumInfo, trackInfo, downloadRequest, t), new RequestOptions<VoidStruct, VoidStruct>()
@@ -269,6 +273,43 @@ namespace Tubifarry.Download.Clients.YouTube
             {
                 int delay = new Random().Next(Options.RandomDelayMin, Options.RandomDelayMax);
                 await Task.Delay(delay, token).ConfigureAwait(false);
+            }
+        }
+
+        // User agents YouTubeMusicAPI (v3.1.1, Internal/Payload.cs) uses for each client. GetStreamingDataAsync can fall back
+        // from the preferred client (WEB_REMIX / VISIONOS) to the TV client for some songs, and googlevideo can answer 403
+        // when the download's User-Agent and headers don't match the client that requested the stream. The library's own
+        // MediaStream sends matching headers; this downloader sent its generic default instead.
+        private const string WebRemixUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
+        private const string VisionOsUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+        private const string TvUserAgent = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1";
+
+        private static string GetStreamClient(string? url)
+        {
+            try
+            {
+                return string.IsNullOrEmpty(url) ? "unknown" : System.Web.HttpUtility.ParseQueryString(new Uri(url).Query).Get("c") ?? "unknown";
+            }
+            catch
+            {
+                return "unknown";
+            }
+        }
+
+        private static void ApplyStreamClientHeaders(LoadRequestOptions options, string streamClient)
+        {
+            options.UserAgent = streamClient switch
+            {
+                "VISIONOS" => VisionOsUserAgent,
+                "TVHTML5" => TvUserAgent,
+                _ => WebRemixUserAgent
+            };
+            options.Headers.Add("Accept", "*/*");
+            options.Headers.Add("Accept-Language", "en-US,en;q=0.9");
+            if (streamClient is not "VISIONOS" and not "TVHTML5")
+            {
+                options.Headers.Add("Origin", "https://music.youtube.com");
+                options.Headers.Add("Referer", "https://music.youtube.com/");
             }
         }
 
