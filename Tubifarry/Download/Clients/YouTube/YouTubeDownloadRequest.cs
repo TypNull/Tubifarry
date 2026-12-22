@@ -32,6 +32,11 @@ namespace Tubifarry.Download.Clients.YouTube
                     await ProcessDownloadAsync(token);
                     return true;
                 }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    _logger.Debug($"Download of '{ReleaseInfo.Title}' was cancelled.");
+                    return false;
+                }
                 catch (Exception ex)
                 {
                     LogAndAppendMessage($"Error processing download: {ex.Message}", LogLevel.Error);
@@ -45,6 +50,18 @@ namespace Tubifarry.Download.Clients.YouTube
                 Priority = RequestPriority.Low,
                 Handler = Options.Handler
             }));
+        }
+
+        /// <summary>
+        /// Stops the album's queued and running work when Lidarr removes the download.
+        /// The base Dispose only cancels while the request is running, so an album that was
+        /// still waiting for a free download slot kept its queued work and started later anyway.
+        /// Cancelling the container also cancels track downloads and post-processing added after this point.
+        /// </summary>
+        public override void Dispose()
+        {
+            _requestContainer.Cancel();
+            base.Dispose();
         }
 
         protected override async Task ProcessDownloadAsync(CancellationToken token)
@@ -71,6 +88,8 @@ namespace Tubifarry.Download.Clients.YouTube
 
             foreach (AlbumSong trackInfo in albumInfo.Songs)
             {
+                token.ThrowIfCancellationRequested();
+
                 if (trackInfo.Id == null)
                 {
                     LogAndAppendMessage($"Skipping track '{trackInfo.Name}' in album '{ReleaseInfo.Album}' because it has no valid download URL.", LogLevel.Debug);
@@ -96,6 +115,10 @@ namespace Tubifarry.Download.Clients.YouTube
                 catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Forbidden)
                 {
                     _logger?.Warn(ex, $"403 Forbidden for track '{trackInfo.Name}' in album '{ReleaseInfo.Album}'.");
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    throw;
                 }
                 catch (Exception ex)
                 {
