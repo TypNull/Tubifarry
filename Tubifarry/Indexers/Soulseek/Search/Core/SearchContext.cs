@@ -101,7 +101,7 @@ public sealed record SearchQuery
         Artist = context.SearchArtist,
         Album = context.SearchAlbum,
         Interactive = context.Interactive,
-        ExpandDirectory = !string.IsNullOrEmpty(context.SearchArtist) && !string.IsNullOrEmpty(context.SearchAlbum),
+        ExpandDirectory = (context.IsVariousArtists || !string.IsNullOrEmpty(context.SearchArtist)) && !string.IsNullOrEmpty(context.SearchAlbum),
         TrackCount = context.TrackCount,
         TrackCounts = context.TrackCounts,
         Tracks = context.Tracks,

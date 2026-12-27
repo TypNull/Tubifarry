@@ -152,10 +152,13 @@ namespace Tubifarry.Indexers.Soulseek
 
         private IGrouping<string, SlskdFileData>? TryExpandDirectory(SlskdSearchData searchTextData, IGrouping<string, SlskdFileData> directoryGroup, SlskdFolderData folderData)
         {
-            if (string.IsNullOrEmpty(searchTextData.Artist) || string.IsNullOrEmpty(searchTextData.Album))
+            if (string.IsNullOrEmpty(searchTextData.Album))
                 return null;
 
-            bool artistMatch = Fuzz.PartialRatio(folderData.Artist, searchTextData.Artist) > 85;
+            // Various Artists releases are searched without an artist, so there is none to compare
+            bool artistMatch = string.IsNullOrEmpty(searchTextData.Artist)
+                ? HasMostTracks(searchTextData, directoryGroup)
+                : Fuzz.PartialRatio(folderData.Artist, searchTextData.Artist) > 85;
             bool albumMatch = Fuzz.PartialRatio(folderData.Album, searchTextData.Album) > 85;
 
             if (!artistMatch || !albumMatch)
@@ -202,6 +205,9 @@ namespace Tubifarry.Indexers.Soulseek
 
             return files.Count == 0 ? null : files.GroupBy(_ => directoryGroup.Key).First();
         }
+
+        private static bool HasMostTracks(SlskdSearchData searchTextData, IEnumerable<SlskdFileData> files) =>
+            searchTextData.TrackCounts is { Count: > 0 } editionCounts && files.Count(IsAudioFile) * 2 >= editionCounts.Min();
 
         private static bool IsAudioFile(SlskdFileData file) =>
             AudioFormatHelper.GetAudioCodecFromExtension(file.Extension ?? Path.GetExtension(file.Filename) ?? "") != AudioFormat.Unknown;
