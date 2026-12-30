@@ -19,7 +19,7 @@ namespace Tubifarry.Download.Clients.YouTube
                 .OrderBy(IsDynamicRangeCompressed)
                 .ThenByDescending(QualityBand)
                 .ThenByDescending(CodecPreference)
-                .ThenBy(AverageKbps)
+                .ThenByDescending(AverageKbps)
                 .ThenBy(s => s.Itag)];
 
             AudioStreamInfo? best = ranked.FirstOrDefault();
