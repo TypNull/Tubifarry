@@ -16,11 +16,11 @@ namespace Tubifarry.Core.Utilities
             pattern ??= _namingConfig?.StandardTrackFormat ?? "{track:0} {Track Title}";
             Dictionary<string, Func<string>> tokenHandlers = GetTokenHandlers(track, album);
             string formattedString = ReplaceTokens(pattern, tokenHandlers);
-            string? name = CleanFileName(formattedString.Split('/', '\\').Last());
+            string? name = FileNameBuilder.CleanFileName(formattedString.Split('/', '\\').Last());
             if (name.TrimStart('.').Length == 0)
                 name = null;
             if (string.IsNullOrWhiteSpace(name))
-                name = CleanFileName(ReplaceTokens("{track:00} - {Track Title}", tokenHandlers)).Trim(' ', '-');
+                name = FileNameBuilder.CleanFileName(ReplaceTokens("{track:00} - {Track Title}", tokenHandlers)).Trim(' ', '-');
 
             if (string.IsNullOrWhiteSpace(name) || name.TrimStart('.').Length == 0)
                 name = $"Track {track?.TrackNumber ?? "0"}";
@@ -33,7 +33,7 @@ namespace Tubifarry.Core.Utilities
             pattern ??= "{Album Title}";
             Dictionary<string, Func<string>> tokenHandlers = GetTokenHandlers(null, album);
             string formattedString = ReplaceTokens(pattern, tokenHandlers);
-            return CleanFileName(formattedString);
+            return FileNameBuilder.CleanFileName(formattedString);
         }
 
         public string BuildArtistFolderName(string? pattern)
@@ -41,7 +41,7 @@ namespace Tubifarry.Core.Utilities
             pattern ??= _namingConfig?.ArtistFolderFormat ?? "{Artist Name}";
             Dictionary<string, Func<string>> tokenHandlers = GetTokenHandlers(null, null);
             string formattedString = ReplaceTokens(pattern, tokenHandlers);
-            return CleanFileName(formattedString);
+            return FileNameBuilder.CleanFileName(formattedString);
         }
 
         private Dictionary<string, Func<string>> GetTokenHandlers(Track? track, Album? album) => new(StringComparer.OrdinalIgnoreCase)
@@ -91,39 +91,6 @@ namespace Tubifarry.Core.Utilities
             return tokenHandlers.TryGetValue($"{{{token}}}", out Func<string>? handler) ? handler() : string.Empty;
         });
 
-        private string CleanFileName(string fileName)
-        {
-            char[] invalidFileNameChars = Path.GetInvalidFileNameChars();
-            char[] invalidPathChars = Path.GetInvalidPathChars();
-            char[] invalidChars = invalidFileNameChars.Union(invalidPathChars).ToArray();
-            fileName = invalidChars.Aggregate(fileName, (current, invalidChar) => current.Replace(invalidChar.ToString(), string.Empty));
-
-            switch (_namingConfig?.ColonReplacementFormat)
-            {
-                case ColonReplacementFormat.Delete:
-                    fileName = fileName.Replace(":", string.Empty);
-                    break;
-
-                case ColonReplacementFormat.Dash:
-                    fileName = fileName.Replace(":", "-");
-                    break;
-
-                case ColonReplacementFormat.SpaceDash:
-                    fileName = fileName.Replace(":", " -");
-                    break;
-
-                case ColonReplacementFormat.SpaceDashSpace:
-                    fileName = fileName.Replace(":", " - ");
-                    break;
-
-                case ColonReplacementFormat.Smart:
-                    fileName = ColonReplaceRegex().Replace(fileName, " - ");
-                    break;
-            }
-
-            return fileName.Trim();
-        }
-
         private static string CleanTitle(string? title)
         {
             if (string.IsNullOrEmpty(title)) return string.Empty;
@@ -157,8 +124,5 @@ namespace Tubifarry.Core.Utilities
 
         [GeneratedRegex(@"^(The|A|An)\s+(.+)$", RegexOptions.IgnoreCase, "de-DE")]
         private static partial Regex TitleTheRegex();
-
-        [GeneratedRegex(@":\s*")]
-        private static partial Regex ColonReplaceRegex();
     }
 }
