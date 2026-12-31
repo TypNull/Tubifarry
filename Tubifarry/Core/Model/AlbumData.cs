@@ -102,7 +102,11 @@ namespace Tubifarry.Core.Model
             if (calculatedBitrate <= 0 && Size.HasValue && Duration > 0)
                 calculatedBitrate = (int)(Size.Value * 8 / (Duration * 1000));
 
-            if (AudioFormatHelper.IsLossyFormat(Codec) && calculatedBitrate != 0)
+            if (Codec == AudioFormat.Opus && calculatedBitrate != 0)
+                // Lidarr has no grade for "Opus 128kbps" (the release shows as Unknown) and grades Opus files as OGG Vorbis Q5-Q10.
+                // Use the grade Lidarr will give the downloaded files. No digits besides the grade: Lidarr's bitrate parser matches numbers inside brackets.
+                title += $" [Opus Q{OpusQualityLevel(calculatedBitrate)}]";
+            else if (AudioFormatHelper.IsLossyFormat(Codec) && calculatedBitrate != 0)
                 title += $" [{Codec} {calculatedBitrate}kbps]";
             else if (!AudioFormatHelper.IsLossyFormat(Codec) && BitDepth != 0)
                 title += SampleRate > 0
@@ -120,6 +124,20 @@ namespace Tubifarry.Core.Model
             title += $" [{SourceTag}]";
             return title;
         }
+
+        /// <summary>
+        /// Maps an Opus bitrate to the OGG Vorbis quality level Lidarr assigns to Opus files (same thresholds as Lidarr's QualityParser).
+        /// Bitrates below Lidarr's lowest threshold are reported as Q5, since YouTube's ~130-160 kbps Opus streams import as Q5.
+        /// </summary>
+        private static int OpusQualityLevel(int kbps) => kbps switch
+        {
+            < 180 => 5,
+            < 205 => 6,
+            < 240 => 7,
+            < 290 => 8,
+            < 410 => 9,
+            _ => 10
+        };
 
         private static string FormatSampleRate(int sampleRate)
             => (sampleRate / 1000.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + "kHz";

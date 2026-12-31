@@ -149,32 +149,13 @@ namespace Tubifarry.Indexers.YouTube
                 albumData.TotalTracks = albumInfo.SongCount;
                 albumData.ExplicitContent = albumInfo.Songs.Any(x => x.IsExplicit);
 
-                AlbumSong? firstTrack = albumInfo.Songs.FirstOrDefault(s => !string.IsNullOrEmpty(s.Id));
-                if (firstTrack?.Id != null)
-                {
-                    try
-                    {
-                        StreamingData streamingData = await _youTubeClient.GetStreamingDataAsync(firstTrack.Id);
-                        AudioStreamInfo? bestStream = YouTubeStreamSelector.Select(streamingData.StreamInfo.OfType<AudioStreamInfo>());
-
-                        if (bestStream != null)
-                        {
-                            albumData.Bitrate = AudioFormatHelper.RoundToStandardBitrate((int)Math.Round(YouTubeStreamSelector.AverageKbps(bestStream)));
-                            albumData.Codec = YouTubeStreamSelector.IsOpus(bestStream) ? AudioFormat.Opus : AudioFormat.AAC;
-                        }
-                        else
-                            albumData.Bitrate = DEFAULT_BITRATE;
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.Debug(ex, $"Failed to get streaming data for track '{firstTrack.Name}' in album '{albumData.AlbumName}'");
-                        albumData.Bitrate = DEFAULT_BITRATE;
-                    }
-                }
-                else
-                {
-                    albumData.Bitrate = DEFAULT_BITRATE;
-                }
+                // No per-album stream lookup here. With YouTubeMusicAPI 3.1.x the streams usually come from the TV fallback
+                // client, which waits out a pre-roll ad (~6-7 s) before returning, so looking up one track per search result
+                // made YouTube searches take minutes. Label the release with the format the download client is set to fetch:
+                // YouTube Music serves Opus (itag 251, ~130-160 kbps, titled [Opus Q5]) and AAC (itag 140, ~128 kbps), and
+                // "Highest Quality" picks the Opus stream (see YouTubeStreamSelector).
+                albumData.Bitrate = DEFAULT_BITRATE;
+                albumData.Codec = _youTubeIndexer.GetPreferredFormat() == PreferredStreamFormat.AAC ? AudioFormat.AAC : AudioFormat.Opus;
             }
             catch (Exception ex)
             {
